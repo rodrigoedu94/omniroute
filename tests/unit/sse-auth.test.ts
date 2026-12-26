@@ -742,6 +742,46 @@ test("evaluateQuotaLimitPolicy aggregates reasons and keeps the earliest valid f
   assert.equal(evaluation.resetAt, earliestReset);
 });
 
+for (const strategy of ["round-robin", "least-used", "expiry-first"]) {
+  test(`${strategy} combo availability leaves usage unchanged until dispatch`, async () => {
+    await settingsDb.updateSettings({ fallbackStrategy: strategy, stickyRoundRobinLimit: 1 });
+    const first = await seedConnection("openai", { priority: 1 });
+    const second = await seedConnection("openai", { priority: 2 });
+    const before = await providersDb.getProviderConnectionById(second.id);
+
+    const probe = await auth.getProviderCredentialsWithQuotaPreflight(
+      "openai",
+      null,
+      [second.id],
+      null,
+      { affinityReadOnly: true }
+    );
+    assert.equal(probe.connectionId, second.id);
+    const after = await providersDb.getProviderConnectionById(second.id);
+    assert.equal(after.lastUsedAt, before.lastUsedAt);
+    assert.equal(after.consecutiveUseCount, before.consecutiveUseCount);
+
+    const dispatched = await auth.getProviderCredentials("openai", null, [first.id]);
+    assert.equal(dispatched.connectionId, first.id);
+    const used = await providersDb.getProviderConnectionById(first.id);
+    assert.ok(used.lastUsedAt);
+    assert.equal(used.consecutiveUseCount, 1);
+  });
+}
+
+test("strict-random combo availability leaves the next draw for dispatch", async () => {
+  await settingsDb.updateSettings({ fallbackStrategy: "strict-random" });
+  for (const priority of [1, 2, 3]) await seedConnection("openai", { priority });
+  const first = await auth.getProviderCredentials("openai");
+  const probe = await auth.getProviderCredentialsWithQuotaPreflight("openai", null, null, null, {
+    affinityReadOnly: true,
+  });
+  const second = await auth.getProviderCredentials("openai");
+  const third = await auth.getProviderCredentials("openai");
+  assert.equal(second.connectionId, probe.connectionId);
+  assert.equal(new Set([first.connectionId, second.connectionId, third.connectionId]).size, 3);
+});
+
 test("getProviderCredentials round-robin stays on the current account while below the sticky limit", async () => {
   await settingsDb.updateSettings({
     fallbackStrategy: "round-robin",

@@ -25,6 +25,8 @@ const {
 } = harness;
 const affinity = await import("../../src/lib/db/sessionAccountAffinity.ts");
 const leaseDb = await import("../../src/lib/db/exclusiveConnectionLeases.ts");
+const providersDb = await import("../../src/lib/db/providers.ts");
+const auth = await import("../../src/sse/services/auth.ts");
 
 const TTL_MS = 1_800_000;
 
@@ -179,6 +181,91 @@ test("managed combo dispatch binds the account selected by the active lease", as
     connection.id
   );
 });
+
+test("a managed combo preflight records the rotation when it claims a replacement", async () => {
+  await settingsDb.updateSettings({ fallbackStrategy: "round-robin", sessionAffinityTtlMs: 0 });
+  const bound = await seedConnection("openai", { name: "bound" });
+  const free = await seedConnection("openai", { name: "free" });
+  const ids = [bound.id, free.id];
+  const key = await apiKeysDb.createApiKey("rotation lease", "test", ["lease:exclusive"], {
+    allowedConnections: ids,
+  });
+  const leaseOwnerId = `vlo_${"B".repeat(43)}`;
+  const acquired = leaseDb.acquireExclusiveConnectionLease({
+    leaseOwnerId,
+    apiKeyId: key.id,
+    provider: "openai",
+    connectionId: bound.id,
+  });
+  assert.equal(acquired.kind, "ACQUIRED");
+  await providersDb.updateProviderConnection(bound.id, { testStatus: "banned" });
+  const selected = await auth.getProviderCredentialsWithQuotaPreflight(
+    "openai",
+    null,
+    ids,
+    "gpt-4.1-mini",
+    {
+      affinityReadOnly: true,
+      lease: {
+        apiKeyId: key.id,
+        mode: "request",
+        context: {
+          leaseOwnerId,
+          leaseOwnerHash: leaseDb.hashLeaseOwnerId(leaseOwnerId),
+          generation: acquired.lease.generation,
+          ownerDiagnostic: "rotation-test",
+        },
+      },
+    }
+  );
+  assert.equal(selected?.connectionId, free.id);
+  assert.equal(leaseDb.getActiveExclusiveConnectionLease(leaseOwnerId)?.connectionId, free.id);
+  assert.equal((await providersDb.getProviderConnectionById(free.id)).consecutiveUseCount, 1);
+});
+
+for (const strategy of ["round-robin", "least-used", "strict-random"]) {
+  test(`a combo without affinity advances ${strategy} exactly once per dispatch`, async () => {
+    await settingsDb.updateSettings({
+      sessionAffinityTtlMs: 0,
+      providerStrategies: {
+        openai: { fallbackStrategy: strategy, stickyRoundRobinLimit: 1 },
+      },
+      requestRetry: 0,
+    });
+    const accounts = [];
+    for (const priority of [1, 2, 3]) {
+      const name = `account-${priority}`;
+      const account = await seedConnection("openai", { name, priority, apiKey: name });
+      accounts.push({ name, id: account.id });
+    }
+    const comboName = "rotation-combo";
+    await combosDb.createCombo({
+      name: comboName,
+      strategy: "priority",
+      models: ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"],
+    });
+    const dispatched: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      dispatched.push(new Headers(init?.headers).get("authorization") || "");
+      return buildOpenAIResponse("ok", "gpt-4.1-mini");
+    };
+
+    const first = await auth.getProviderCredentials("openai");
+    for (const session of ["second", "third"]) {
+      const response = await sendComboRequest(comboName, session);
+      assert.equal(response.status, 200);
+      await response.text();
+    }
+    const remaining = accounts.filter((a) => a.id !== first.connectionId);
+    assert.deepEqual(dispatched.sort(), remaining.map((a) => `Bearer ${a.name}`).sort());
+    if (strategy !== "strict-random") {
+      for (const account of remaining) {
+        const used = await providersDb.getProviderConnectionById(account.id);
+        assert.equal(used.consecutiveUseCount, 1);
+      }
+    }
+  });
+}
 
 test("without session affinity the combo still dispatches and writes no binding", async () => {
   await settingsDb.updateSettings({

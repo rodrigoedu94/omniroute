@@ -1108,6 +1108,7 @@ async function materializeConnection(
   options: CredentialSelectionOptions,
   extra: DeferredLeaseSelection & {
     exclusiveLease?: ExclusiveConnectionLease;
+    rotationPending?: true;
     reactivatedFromInactive?: boolean;
     routingLease?: AntigravityLease;
     requestedModel?: string | null;
@@ -2555,6 +2556,7 @@ export async function getProviderCredentials(
       providerDefaultConcurrency
     );
 
+    let nextUseCount: number | undefined;
     if (connection) {
       // Active lease, API-key preference, or session affinity selected before global routing.
     } else if (strategy === "round-robin") {
@@ -2580,11 +2582,7 @@ export async function getProviderCredentials(
             "AUTH",
             `${provider} round-robin: staying with ${current.id?.slice(0, 8)}... (count=${currentCount}/${stickyLimit})`
           );
-          // Update lastUsedAt and increment count (await to ensure persistence)
-          const nextCount = (connection.consecutiveUseCount || 0) + 1;
-          const commit = planLastUsedCommit(connection, connectionsRaw, nextCount);
-          if (options.lease) commitSelectionSideEffects = commit;
-          else await commit();
+          nextUseCount = currentCount + 1;
         } else {
           // Pick the least recently used (excluding current if possible)
           // Also penalize accounts with high backoffLevel (previously rate-limited)
@@ -2595,10 +2593,7 @@ export async function getProviderCredentials(
             `${provider} round-robin: switching to LRU ${connection.id?.slice(0, 8)}... (current count=${currentCount} >= limit=${stickyLimit} or no lastUsedAt)`
           );
 
-          // Update lastUsedAt and reset count to 1 (await to ensure persistence)
-          const commit = planLastUsedCommit(connection, connectionsRaw, 1);
-          if (options.lease) commitSelectionSideEffects = commit;
-          else await commit();
+          nextUseCount = 1;
         }
       } else {
         // Fallback scenario: excluded an account due to failure
@@ -2610,10 +2605,7 @@ export async function getProviderCredentials(
           `${provider} round-robin: FALLBACK MODE - excluded_count=${excludedConnectionIds.size} excluded=${formatConnectionPrefixesForLog(excludedConnectionIds)} picked_lru=${connection.id?.slice(0, 8)}...`
         );
 
-        // Update lastUsedAt and reset count to 1 (await to ensure persistence)
-        const commit = planLastUsedCommit(connection, connectionsRaw, 1);
-        if (options.lease) commitSelectionSideEffects = commit;
-        else await commit();
+        nextUseCount = 1;
       }
     } else if (strategy === "p2c") {
       const candidatePool = orderedConnections;
@@ -2679,15 +2671,7 @@ export async function getProviderCredentials(
             planWeights: providerOverride.planWeights,
           }
         );
-      // Record the use (#10945). This strategy sorts on the very field it was
-      // not writing, so on a pool where every lastUsedAt is null the tie-break
-      // fell through to `priority` and returned the SAME connection on every
-      // call, forever — the opposite of the documented behaviour, and silent.
-      // round-robin is the only other strategy that reads lastUsedAt and it has
-      // always committed here; least-used now does the same.
-      const commit = planLastUsedCommit(connection, connectionsRaw, 1);
-      if (options.lease) commitSelectionSideEffects = commit;
-      else await commit();
+      nextUseCount = 1;
     } else if (strategy === "cost-optimized") {
       // Cost Optimized: sort by priority ascending (lower = cheaper/preferred)
       // Future: can be enhanced with actual cost data per provider
@@ -2695,7 +2679,7 @@ export async function getProviderCredentials(
     } else if (strategy === "strict-random") {
       // Strict Random: shuffle deck — uses each account once before reshuffling
       const ids = orderedConnections.map((c) => c.id);
-      if (options.lease) {
+      if (options.lease || options.affinityReadOnly) {
         const plan = planNextFromDeckSync(`conn:${provider}`, ids);
         connection =
           orderedConnections.find((c) => c.id === plan.selectedId) || orderedConnections[0];
@@ -2707,6 +2691,12 @@ export async function getProviderCredentials(
     } else {
       // Default: fill-first (already sorted by priority in getProviderConnections)
       connection = orderedConnections[0];
+    }
+
+    if (nextUseCount !== undefined) {
+      const commit = planLastUsedCommit(connection, connectionsRaw, nextUseCount);
+      if (options.lease || options.affinityReadOnly) commitSelectionSideEffects = commit;
+      else await commit();
     }
 
     // Spread concurrent OAuth sessions over peer accounts — except when expiry-first runs in
@@ -2823,6 +2813,7 @@ export async function getProviderCredentials(
 
     return materializeConnection(connection, options, {
       exclusiveLease,
+      ...(!options.lease && commitSelectionSideEffects ? { rotationPending: true as const } : {}),
       ...probeStamp,
       routingLease: reserved.lease,
       requestedModel,
