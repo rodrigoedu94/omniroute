@@ -42,6 +42,10 @@ export function createComboCredentialPreflight(
       notePinnedSessionAdmissionBlocked();
     const availability = getComboCredentialAvailability(creds);
     if (availability !== true) return availability;
+    if ("rotationPending" in creds && creds.rotationPending) {
+      comboPreselectedCredentials.delete(getComboCredentialCacheKey(modelString, target));
+      return true;
+    }
     // OAuth selection must happen atomically with occupancy reservation in the
     // actual dispatch. Availability preflight may finish well before a combo
     // target runs, so caching OAuth credentials here would reintroduce a race.
