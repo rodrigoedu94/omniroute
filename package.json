@@ -568,6 +568,7 @@
     "onnxruntime-node": false
   },
   "overrides": {
+    "cross-spawn@7": "^7.1.2",
     "browserslist": "^4.28.8",
     "joi": "^18.2.9",
     "onnxruntime-node": "1.30.0",
@@ -596,9 +597,7 @@
     "jsdom": {
       "undici": "^7.30.2"
     },
-    "node-gyp": {
-      "undici": "^6.28.0"
-    },
+    "node-gyp": "^13.2.0",
     "concurrently": {
       "shell-quote": "^1.9.0"
     },
@@ -616,7 +615,7 @@
       "katex": "^0.18.2"
     },
     "socket.io-parser": "^4.2.7",
-    "tar": "^7.5.21",
+    "tar": "^8.2.1",
     "libxmljs2": {
       "minimatch": "^11.0.4"
     },

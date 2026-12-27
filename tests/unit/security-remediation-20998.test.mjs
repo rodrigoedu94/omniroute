@@ -143,18 +143,21 @@ test("undici: every locked release line in every scope is at or above its fixed 
 });
 
 test("undici: the root and every scoped lockfile agree on the fixed release lines", () => {
-  // electron ships the 7.x line, @omniroute/opencode-plugin-v2 the 8.x line;
-  // both were missed by the first cut of this fix (#20999).
+  // Electron needs both lines: @electron/get uses 7.x and node-gyp 13 uses 8.x.
   const electron = lockedUndiciEntries("electron");
   assert.ok(electron.length > 0, "electron/package-lock.json must lock undici");
-  for (const entry of electron) {
-    assert.equal(tuple(entry.version)[0], 7, `electron stays on the 7.x line: ${entry.version}`);
-    assert.ok(atLeast(entry.version, UNDICI_FIXED[7]));
+  const electronLines = new Set(electron.map((entry) => tuple(entry.version)[0]));
+  assert.deepEqual(electronLines, new Set([7, 8]), "electron must lock undici 7.x and 8.x");
+  for (const { path, version } of electron) {
+    const floor = UNDICI_FIXED[tuple(version)[0]];
+    assert.ok(
+      atLeast(version, floor),
+      `electron ${path} resolves ${version}, expected >= ${floor}`
+    );
   }
   const pluginV2 = lockedUndiciEntries("@omniroute/opencode-plugin-v2");
   assert.ok(pluginV2.length > 0, "opencode-plugin-v2/package-lock.json must lock undici");
   for (const entry of pluginV2) {
-    if (entry.path.includes("node-gyp")) continue; // 6.x, outside the advisory
     assert.equal(tuple(entry.version)[0], 8, `plugin-v2 stays on the 8.x line: ${entry.version}`);
     assert.ok(atLeast(entry.version, UNDICI_FIXED[8]));
   }
@@ -181,16 +184,24 @@ test("undici: manifest floors cannot resolve back to a vulnerable version", () =
     promptfooRange && atLeast(rangeFloor(promptfooRange), UNDICI_FIXED[7]),
     `overrides.promptfoo["undici@7"] "${promptfooRange}" still allows 7.30.1 — raise it to ^7.30.2+`
   );
+});
 
+test("undici: scoped manifests enforce the fixed floor for each release line", () => {
   // #20999: the scoped manifests need their own floors, otherwise a fresh
   // `npm install` inside electron/ or @omniroute/opencode-plugin-v2/ re-resolves
   // the vulnerable version even though the root lockfile is clean.
   const electron = readJson("electron/package.json");
-  const electronRange = electron.overrides?.undici;
-  assert.ok(
-    electronRange && atLeast(rangeFloor(electronRange), UNDICI_FIXED[7]),
-    `electron overrides.undici "${electronRange}" still allows 7.30.1 — raise it to ^7.30.2+`
-  );
+  for (const major of [7, 8]) {
+    const key = `undici@${major}`;
+    const range = electron.overrides?.[key];
+    assert.ok(range, `electron must override ${key}`);
+    const floor = rangeFloor(range);
+    assert.equal(tuple(floor)[0], major, `electron ${key} must stay on its release line`);
+    assert.ok(
+      atLeast(floor, UNDICI_FIXED[major]),
+      `electron ${key} "${range}" must start at ${UNDICI_FIXED[major]} or later`
+    );
+  }
   const pluginV2 = readJson("@omniroute/opencode-plugin-v2/package.json");
   const pluginRange =
     pluginV2.overrides?.["undici@8"] ?? pluginV2.overrides?.undici ?? pluginV2.dependencies?.undici;
@@ -590,9 +601,7 @@ test("lockfiles: every undici entry in every scope is registry-pinned with sha51
 });
 
 test("lockfiles: the scoped undici copies sit on their fixed release lines", () => {
-  // electron ships the 7.x line and @omniroute/opencode-plugin-v2 the 8.x line;
-  // both must be at/above the advisory's fixed version, and the unrelated 6.x
-  // copy under node-gyp must stay untouched (outside the affected ranges).
+  // Include nested copies: node-gyp 13 also uses the affected 8.x line.
   for (const scope of ["electron", "@omniroute/opencode-plugin-v2"]) {
     const lock = readJson(`${scope}/package-lock.json`);
     const entries = Object.entries(lock.packages ?? {}).filter(([p]) =>
@@ -600,7 +609,6 @@ test("lockfiles: the scoped undici copies sit on their fixed release lines", () 
     );
     assert.ok(entries.length > 0, `[${scope}] expected a locked undici`);
     for (const [path, entry] of entries) {
-      if (path.includes("node-gyp")) continue;
       const major = tuple(entry.version)[0];
       assert.ok(
         atLeast(entry.version, UNDICI_FIXED[major]),
