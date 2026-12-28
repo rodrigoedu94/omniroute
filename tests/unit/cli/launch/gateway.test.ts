@@ -4,7 +4,7 @@ import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -18,6 +18,7 @@ import {
   freePort,
   gatewayJson,
   healthy,
+  hasFile,
   listen404,
   makeTempDir,
   pidAlive,
@@ -40,6 +41,13 @@ type Handle = { baseUrl: string; owned: boolean; release: () => Promise<void> };
 
 async function setup(t: TestContext) {
   const dir = makeTempDir("launch-gw-");
+  const dataDir = join(dir, "services");
+  const previous = process.env.DATA_DIR;
+  process.env.DATA_DIR = dataDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = previous;
+  });
   const port = await freePort();
   usedPorts.add(port);
   const tracker = createPidTracker();
@@ -71,7 +79,7 @@ async function setup(t: TestContext) {
     snapshotPids(dir, tracker);
     return handle;
   };
-  return { dir, port, tracker, acquire, extraKill };
+  return { dir, dataDir, port, tracker, acquire, extraKill };
 }
 
 const readyRecord = (dir: string) =>
@@ -79,6 +87,13 @@ const readyRecord = (dir: string) =>
     const g = gatewayJson(dir);
     return g && g.state === "ready" ? g : null;
   });
+
+test("gateway fixtures isolate PID files before acquiring a lease", async (t) => {
+  const inherited = process.env.DATA_DIR;
+  const { dir } = await setup(t);
+  assert.notEqual(process.env.DATA_DIR, inherited);
+  assert.equal(process.env.DATA_DIR, join(dir, "services"));
+});
 
 test("starts a gateway when down: owned, healthy, gateway.json reaches ready", async (t) => {
   const { dir, port, tracker, acquire } = await setup(t);
@@ -99,6 +114,247 @@ test("starts a gateway when down: owned, healthy, gateway.json reaches ready", a
   assert.equal(status.kept, false);
   assert.equal(status.state, "ready");
 });
+
+test("the launcher waits for its own child even before its title identifies it", async (t) => {
+  const { dir, port, acquire } = await setup(t);
+  const realFetch = globalThis.fetch;
+  let probes = 0;
+  const handle = await acquire({
+    log: () => {
+      // Both loopback probes and any immediate fallback see a cold port.
+      t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+        if (++probes <= 3) return new Response(null, { status: 503 });
+        return realFetch(...args);
+      });
+    },
+    overrides: { classifyPidIdentity: () => "foreign" },
+  });
+  assert.ok(probes > 3);
+  assert.equal(handle.owned, true);
+  assert.ok(await readyRecord(dir));
+  assert.equal(await healthy(port), true);
+});
+
+type ServicePid = { service: string; pid: number; when: "startup" | "detached" };
+
+function setServicePid(dataDir: string, { service, pid }: ServicePid) {
+  mkdirSync(join(dataDir, service), { recursive: true });
+  writeFileSync(join(dataDir, service, ".pid"), String(pid));
+}
+
+async function keepDuringReadiness(t: TestContext, file?: ServicePid) {
+  const { dir, dataDir, acquire, tracker, port } = await setup(t);
+  if (file?.when === "startup") setServicePid(dataDir, file);
+  const resume = Promise.withResolvers<void>();
+  let waiting = 0;
+  let joining = false;
+  const pending = [
+    acquire({
+      log: () => {
+        t.mock.method(globalThis, "fetch", async () => {
+          // Make the second acquire join the boot in progress, then hold both health replies.
+          if (joining) {
+            joining = false;
+            return new Response(null, { status: 503 });
+          }
+          waiting++;
+          await resume.promise;
+          return new Response(null, { status: 200 });
+        });
+      },
+    }),
+  ];
+  try {
+    assert.ok(await waitFor(() => waiting === 2));
+    joining = true;
+    pending.push(acquire());
+    assert.ok(await waitFor(() => waiting === 4));
+    const record = await readyRecord(dir);
+    assert.ok(record);
+    snapshotPids(dir, tracker);
+    assert.deepEqual(await gw.keepGateway({ stateDir: dir }), { kept: true });
+    assert.ok(await waitFor(() => !pidAlive(record.reaperPid)));
+    assert.equal(gatewayJson(dir).generation, record.generation);
+    if (file?.when === "detached") setServicePid(dataDir, file);
+  } finally {
+    resume.resolve();
+    await Promise.allSettled(pending);
+    t.mock.restoreAll();
+  }
+  const handles = await Promise.all(pending);
+  assert.ok(handles.every((handle) => handle.owned));
+  assert.equal(await healthy(port), true);
+}
+
+test("keep can detach the reaper while the owner and a joiner await health", (t) =>
+  keepDuringReadiness(t));
+
+for (const service of ["supervisor", "server"]) {
+  test(`keep ignores an old ${service} PID whose process is gone`, async (t) => {
+    const dead = 2_147_483_647;
+    assert.equal(pidAlive(dead), false);
+    await keepDuringReadiness(t, { service, pid: dead, when: "startup" });
+  });
+
+  test(`keep rejects a different live ${service} without stopping it`, async (t) => {
+    const otherPort = await freePort();
+    const other = spawnFakeGateway(otherPort);
+    const tracker = createPidTracker();
+    tracker.track(other.pid);
+    t.after(async () => {
+      reportForcedKills(t.name, await tracker.stopAll());
+    });
+    assert.ok(other.pid && (await waitFor(() => healthy(otherPort))));
+    // Replace the file only after the reaper has stopped refreshing its server record.
+    const pid = other.pid;
+    await assert.rejects(keepDuringReadiness(t, { service, pid, when: "detached" }), {
+      code: "GatewayStartTimeout",
+    });
+    assert.equal(await healthy(otherPort), true);
+  });
+}
+
+test("keep still recognizes the original gateway with an inherited Node title", async (t) => {
+  const previous = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = "--title=worker";
+  try {
+    await keepDuringReadiness(t);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previous;
+  }
+});
+
+test("keep before the first server PID still waits for the spawned reaper", async (t) => {
+  const { dir, port, tracker, acquire } = await setup(t);
+  const realFetch = globalThis.fetch;
+  let probes = 0;
+  const handle = await acquire({
+    log: () => {
+      // Keep the generation before the reaper can take the spawn lock and write a server PID.
+      const record = snapshotPids(dir, tracker);
+      assert.equal(record.serverPid, null);
+      stateMod.writeGatewayRecord(dir, { ...record, state: "kept", keptAt: Date.now() });
+      t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+        if (++probes <= 2) return new Response(null, { status: 503 });
+        return realFetch(...args);
+      });
+    },
+  }).finally(async () => {
+    // Even a failed acquire can leave a deliberately kept gateway behind.
+    await waitFor(() => snapshotPids(dir, tracker)?.serverPid);
+  });
+  assert.equal(handle.owned, true);
+  assert.equal(gatewayJson(dir).state, "kept");
+  assert.equal(await healthy(port), true);
+});
+
+for (const verdict of ["ready", "recover", "foreign", "timeout"]) {
+  test(`an adopted reaper during startup respects the new identity and lease (${verdict})`, async (t) => {
+    const { dir, tracker, acquire, port } = await setup(t);
+    const resume = Promise.withResolvers<void>();
+    let probes = 0;
+    const pending = acquire({
+      flags: verdict === "timeout" ? { startTimeoutMs: 50 } : {},
+      overrides: verdict === "foreign" ? { classifyPidIdentity: () => "foreign" } : {},
+      log: () => {
+        t.mock.method(globalThis, "fetch", async () => {
+          probes++;
+          await resume.promise;
+          return new Response(null, { status: verdict === "timeout" ? 503 : 200 });
+        });
+      },
+    });
+    try {
+      assert.ok(await waitFor(() => probes === 2));
+      t.mock.restoreAll();
+      const original = await readyRecord(dir);
+      assert.ok(original);
+      snapshotPids(dir, tracker);
+      process.kill(original.reaperPid, "SIGKILL");
+      assert.ok(await waitFor(() => !pidAlive(original.reaperPid)));
+      const adopter = await acquire();
+      assert.equal(adopter.owned, true);
+      const current = gatewayJson(dir);
+      assert.equal(current.generation, original.generation);
+      assert.equal(current.serverPid, original.serverPid);
+      assert.notEqual(current.reaperPid, original.reaperPid);
+      if (verdict === "recover") {
+        // A supervisor can replace its worker before the next reaper scan updates serverPid.
+        const staleWorker = 2_147_483_647;
+        assert.equal(pidAlive(staleWorker), false);
+        assert.equal(pidAlive(current.supervisorPid), true);
+        stateMod.writeGatewayRecord(dir, { ...current, serverPid: staleWorker });
+      }
+      if (verdict === "timeout") await sleep(60);
+      resume.resolve();
+      if (["ready", "recover"].includes(verdict)) assert.equal((await pending).owned, true);
+      else {
+        await assert.rejects(pending, {
+          code: "GatewayStartTimeout",
+          message: verdict === "timeout" ? /within/ : /exited/,
+        });
+      }
+      assert.equal(pidAlive(current.reaperPid), true);
+      assert.equal(await healthy(port), true);
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([pending]);
+    }
+  });
+}
+
+test("a successful probe cannot claim a replacement generation", async (t) => {
+  const { dir, tracker, acquire } = await setup(t);
+  await assert.rejects(
+    acquire({
+      log: () => {
+        // Replace the record while the spawn lock still excludes the reaper.
+        const record = snapshotPids(dir, tracker);
+        stateMod.writeGatewayRecord(dir, { ...record, generation: "replacement", reaperPid: null });
+        t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
+      },
+    }),
+    { code: "GatewayStartTimeout" }
+  );
+  assert.equal(gatewayJson(dir).generation, "replacement");
+});
+
+// Each poll probes IPv4 and IPv6 together. A retry can reach a different gateway.
+for (const swapAt of ["first failure", "successful retry"]) {
+  test(`a replacement at the ${swapAt} cannot inherit the startup lease`, async (t) => {
+    const { dir, tracker, acquire } = await setup(t);
+    let probes = 0;
+    await assert.rejects(
+      acquire({
+        overrides: { classifyPidIdentity: () => "unknown" },
+        log: () => {
+          t.mock.method(globalThis, "fetch", async () => {
+            const probe = ++probes;
+            if (probe === (swapAt === "first failure" ? 1 : 3)) {
+              // The reaper detaches on a generation change. Track its child first.
+              const record = await readyRecord(dir);
+              if (record?.serverPid) {
+                snapshotPids(dir, tracker);
+                stateMod.writeGatewayRecord(dir, {
+                  ...record,
+                  generation: "replacement",
+                  reaperPid: null,
+                });
+              }
+            }
+            return new Response(null, { status: probe <= 2 ? 503 : 200 });
+          });
+        },
+      }),
+      { code: "GatewayStartTimeout", message: /exited/ }
+    );
+    assert.equal(probes, swapAt === "first failure" ? 2 : 4);
+    assert.equal(gatewayJson(dir).generation, "replacement");
+    assert.ok(tracker.seen.has(gatewayJson(dir).serverPid));
+    assert.deepEqual(readdirSync(join(dir, "leases")), []);
+  });
+}
 
 test("the gateway child gets OMNIROUTE_SERVER_HOST=127.0.0.1, the test process does not", async (t) => {
   const { dir, port, acquire } = await setup(t);
@@ -151,6 +407,42 @@ test("two concurrent acquires share one child and one reaper", async (t) => {
   assert.equal(status.leases, 2);
   assert.equal(reaperPids(dir).length, 1, "exactly one reaper");
   assert.equal(fakeGatewayPids(`--port ${port}`).length, 1, "exactly one gateway child");
+});
+
+test("a joiner recognizes the reaper before its entry script runs", async (t) => {
+  const { dir, acquire, tracker } = await setup(t);
+  const preload = join(dir, "hold-reaper.mjs");
+  const resume = join(dir, "resume");
+  writeFileSync(
+    preload,
+    `import { existsSync, writeFileSync } from "node:fs";
+     import { setTimeout as delay } from "node:timers/promises";
+     if (process.env.OMNIROUTE_LAUNCH_REAPER_SPEC) {
+       writeFileSync(new URL("waiting", import.meta.url), String(process.pid));
+       const limit = Date.now() + 10000;
+       while (!existsSync(new URL("resume", import.meta.url)) && Date.now() < limit) await delay(20);
+     }`
+  );
+
+  const previous = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--title=worker --import=${pathToFileURL(preload).href}`;
+  const first = acquire();
+  const both = [first];
+  try {
+    assert.ok(await waitFor(() => hasFile(join(dir, "waiting"))));
+    const original = snapshotPids(dir, tracker);
+    both.push(acquire());
+    assert.ok(await waitFor(() => readdirSync(join(dir, "leases")).length === 2));
+    assert.equal(gatewayJson(dir).generation, original.generation);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previous;
+    writeFileSync(resume, "");
+    await Promise.allSettled(both);
+  }
+  const handles = await Promise.all(both);
+  assert.ok(handles.every((handle) => handle.owned));
+  assert.ok(await readyRecord(dir));
 });
 
 test("last release stops the gateway after grace, not while another lease is live", async (t) => {

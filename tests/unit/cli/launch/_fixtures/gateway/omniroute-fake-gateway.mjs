@@ -1,5 +1,5 @@
 // Fake OmniRoute gateway for the gateway lifecycle tests. NOT a real server.
-//   node fake-gateway.mjs --port <n> [--mode ok|never-listen]
+//   node omniroute-fake-gateway.mjs --port <n> [--mode ok|never-listen]
 // ok:           answers 200 on /api/monitoring/health (and 404 elsewhere)
 // never-listen: stays alive without binding (readiness never succeeds)
 // (env assertions go through env-probe-gateway.mjs)
