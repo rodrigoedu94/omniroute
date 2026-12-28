@@ -304,21 +304,24 @@ for (const verdict of ["ready", "recover", "foreign", "timeout"]) {
   });
 }
 
-test("a successful probe cannot claim a replacement generation", async (t) => {
-  const { dir, tracker, acquire } = await setup(t);
-  await assert.rejects(
-    acquire({
-      log: () => {
-        // Replace the record while the spawn lock still excludes the reaper.
-        const record = snapshotPids(dir, tracker);
-        stateMod.writeGatewayRecord(dir, { ...record, generation: "replacement", reaperPid: null });
-        t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
-      },
-    }),
-    { code: "GatewayStartTimeout" }
-  );
-  assert.equal(gatewayJson(dir).generation, "replacement");
-});
+for (const reaper of ["gone", "alive"]) {
+  test(`a successful probe cannot claim a replacement generation, reaper ${reaper}`, async (t) => {
+    const { dir, tracker, acquire } = await setup(t);
+    await assert.rejects(
+      acquire({
+        log: () => {
+          // Replace the record while the spawn lock still excludes the reaper.
+          const record = snapshotPids(dir, tracker);
+          const reaperPid = reaper === "alive" ? record.reaperPid : null;
+          stateMod.writeGatewayRecord(dir, { ...record, generation: "replacement", reaperPid });
+          t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
+        },
+      }),
+      { code: "GatewayStartTimeout" }
+    );
+    assert.equal(gatewayJson(dir).generation, "replacement");
+  });
+}
 
 // Each poll probes IPv4 and IPv6 together. A retry can reach a different gateway.
 for (const swapAt of ["first failure", "successful retry"]) {
