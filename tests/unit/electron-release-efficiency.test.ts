@@ -72,6 +72,25 @@ test("Electron release and CI smoke install the locked desktop tree without life
   assert.equal(pack?.run, "npm run pack -- --publish never");
 });
 
+test("Linux cross-packaging installs locked sharp binaries before the license check", () => {
+  const { steps } = release.jobs.build;
+  const linux = steps.find((step) => step.run?.includes("@wreq-js/binding-linux-arm64-gnu@"));
+  assert.equal(linux?.if, "matrix.platform == 'linux'");
+  assert.ok(linux.run);
+  const { packages } = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8"));
+  const install = linux.run
+    .replace(/\\\n\s*/g, " ")
+    .split("\n")
+    .find((line) => line.startsWith("npm install "));
+  assert.ok(install);
+  assert.ok(install.includes("--no-save") && install.includes("--ignore-scripts"));
+  for (const name of ["@img/sharp-linux-arm64", "@img/sharp-libvips-linux-arm64"]) {
+    const { version } = packages[`node_modules/${name}`];
+    assert.ok(install.split(/\s+/).includes(`${name}@${version}`), `missing lock pin for ${name}`);
+  }
+  assert.ok(linux.run.indexOf("npm run check:licenses") > linux.run.indexOf("npm install"));
+});
+
 test("Electron release hydrates both web build paths and passes cross-targets to staging", () => {
   const { steps, strategy } = release.jobs.build;
   const binding = steps.find(

@@ -97,7 +97,7 @@ function buildWebTree(root: string): void {
   }
 }
 
-function writeNative(root: string, relPath: string, content: string): void {
+function writeNative(root: string, relPath: string, content: string | Buffer): void {
   const target = path.join(root, ...relPath.split("/"));
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, content);
@@ -378,13 +378,124 @@ test("hydratePlatformNatives swaps install-machine-forked packages for this leg"
   }
 });
 
+function linuxNatives(root: string, arch: string): void {
+  writeNative(root, `better-sqlite3/prebuilds/linux-${arch}.node`, "napi");
+  writeNative(root, `@wreq-js/binding-linux-${arch}-gnu/wreq-js.linux-${arch}-gnu.node`, "rust");
+  writeNative(root, `onnxruntime-node/bin/napi-v6/linux/${arch}/libonnxruntime.so`, "ort");
+}
+
+function sharpNatives(root: string, arch: string, machine: number): void {
+  const header = Buffer.alloc(64);
+  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  header.writeUInt16LE(3, 16);
+  header.writeUInt16LE(machine, 18);
+  const binding = `@img/sharp-linux-${arch}`;
+  const vips = `@img/sharp-libvips-linux-${arch}`;
+  writeNative(
+    root,
+    "sharp/package.json",
+    JSON.stringify({
+      optionalDependencies: {
+        "@img/sharp-linux-x64": "0.35.6",
+        "@img/sharp-linux-arm64": "0.35.6",
+        "@img/sharp-libvips-linux-x64": "1.3.5",
+        "@img/sharp-libvips-linux-arm64": "1.3.5",
+      },
+    })
+  );
+  writeNative(
+    root,
+    `${binding}/package.json`,
+    JSON.stringify({ name: binding, version: "0.35.6", exports: { "./sharp.node": "./index.cjs" } })
+  );
+  writeNative(root, `${binding}/index.cjs`, "throw Error('never load a cross-built addon')");
+  writeNative(root, `${binding}/lib/sharp-linux-${arch}-0.35.6.node`, header);
+  writeNative(
+    root,
+    `${vips}/package.json`,
+    JSON.stringify({
+      name: vips,
+      version: "1.3.5",
+      exports: { "./binary": "./lib/libvips-cpp.so.8.18.8" },
+    })
+  );
+  writeNative(root, `${vips}/lib/libvips-cpp.so.8.18.8`, header);
+}
+
+test("Linux cross-packaging needs the sharp addon and libvips for each requested CPU", async (t) => {
+  const root = tmpDir("s8-sharp-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const standaloneNodeModules = path.join(root, "standalone");
+  const sourceNodeModules = path.join(root, "host");
+  const hydrate = () =>
+    bundleMod.runHydrate({
+      standaloneNodeModules,
+      sourceNodeModules,
+      platform: "linux",
+      arch: "x64,arm64",
+    });
+  for (const arch of ["x64", "arm64"]) {
+    linuxNatives(standaloneNodeModules, arch);
+    linuxNatives(sourceNodeModules, arch);
+  }
+  sharpNatives(standaloneNodeModules, "x64", 62);
+  sharpNatives(sourceNodeModules, "x64", 62);
+  await assert.rejects(hydrate, /sharp-linux-arm64/);
+  sharpNatives(sourceNodeModules, "arm64", 183);
+  assert.deepEqual((await hydrate()).verified, ["x64", "arm64"]);
+
+  const verify = () =>
+    verifyBundledNatives({
+      nodeModulesDir: standaloneNodeModules,
+      platform: "linux",
+      arch: "arm64",
+    });
+  for (const rel of [
+    "@img/sharp-linux-arm64/lib/sharp-linux-arm64-0.35.6.node",
+    "@img/sharp-libvips-linux-arm64/lib/libvips-cpp.so.8.18.8",
+  ]) {
+    const file = path.join(standaloneNodeModules, rel);
+    const data = fs.readFileSync(file);
+    fs.unlinkSync(file);
+    assert.equal(verify().ok, false, `missing ${rel}`);
+    fs.writeFileSync(file, data.subarray(0, 20));
+    assert.equal(verify().ok, false, `truncated ELF header in ${rel}`);
+    const x64 = Buffer.from(data);
+    x64.writeUInt16LE(62, 18);
+    fs.writeFileSync(file, x64);
+    assert.equal(verify().ok, false, `wrong CPU in ${rel}`);
+    fs.writeFileSync(file, data);
+    assert.equal(verify().ok, true);
+  }
+});
+
+test("Linux sharp verification uses the bundled versions and entry points", (t) => {
+  const root = tmpDir("s8-sharp-manifest-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  linuxNatives(root, "arm64");
+  sharpNatives(root, "arm64", 183);
+  const verify = () =>
+    verifyBundledNatives({ nodeModulesDir: root, platform: "linux", arch: "arm64" });
+  const vips = "@img/sharp-libvips-linux-arm64";
+  const pkg = path.join(root, vips, "package.json");
+  const original = fs.readFileSync(pkg, "utf8");
+  assert.equal(verify().ok, true);
+  fs.writeFileSync(pkg, original.replace("1.3.5", "1.3.4"));
+  assert.equal(verify().ok, false, "unmatched optional dependency");
+  fs.writeFileSync(pkg, original.replace("8.18.8", "8.18.7"));
+  assert.equal(verify().ok, false, "missing exported shared object");
+  fs.writeFileSync(pkg, original);
+  assert.equal(verify().ok, true);
+  fs.unlinkSync(path.join(root, "@img/sharp-linux-arm64/index.cjs"));
+  assert.equal(verify().ok, false, "missing addon entry point");
+});
+
 test("verifyBundledNatives asserts serviceability and honors the onnx darwin-x64 exemption", () => {
   const root = tmpDir("s8-natives-");
   try {
     const nm = path.join(root, "node_modules");
-    writeNative(nm, "better-sqlite3/prebuilds/linux-x64.node", "napi");
-    writeNative(nm, "@wreq-js/binding-linux-x64-gnu/wreq-js.linux-x64-gnu.node", "rust");
-    writeNative(nm, "onnxruntime-node/bin/napi-v6/linux/x64/libonnxruntime.so", "ort");
+    linuxNatives(nm, "x64");
+    sharpNatives(nm, "x64", 62);
 
     const good = verifyBundledNatives({ nodeModulesDir: nm, platform: "linux", arch: "x64" });
     assert.equal(

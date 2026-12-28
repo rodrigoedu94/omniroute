@@ -229,14 +229,17 @@ jobs:
       # The Linux leg produces x64 + arm64 installers from one x64 runner. npm
       # deliberately installs only host-compatible optional dependencies, so
       # hydrateNativeDeps cannot source the arm64 fork unless we fetch the exact
-      # package pinned in package-lock before either build path runs.
+      # packages pinned in package-lock before either build path runs.
       - name: Install Linux arm64 wreq binding for cross-package
         if: matrix.platform == 'linux'
         shell: bash
         run: |
           npm install --no-save --ignore-scripts --force --legacy-peer-deps \
-            @wreq-js/binding-linux-arm64-gnu@3.2.0
+            @wreq-js/binding-linux-arm64-gnu@3.2.0 \
+            @img/sharp-linux-arm64@0.35.6 \
+            @img/sharp-libvips-linux-arm64@1.3.5
           git diff --exit-code -- package.json package-lock.json
+          npm run check:licenses
           mkdir -p "$RUNNER_TEMP/omniroute-wreq-verify"
           DATA_DIR="$RUNNER_TEMP/omniroute-wreq-verify" node --import tsx/esm --test \
             --test-name-pattern='wreq-js 3.2 manifest pins all nine' \
@@ -294,7 +297,7 @@ jobs:
           ELECTRON_TARGET_PLATFORM: ${{ matrix.os }}
           ELECTRON_TARGET_ARCHS: ${{ matrix.arch }}
         # Both bundle paths need the leg's optional forks, including the Linux
-        # arm64 wreq binding. Verify SQLite, wreq and ONNX for every target.
+        # arm64 wreq and sharp bindings. Verify every target before packaging.
         run: node scripts/build/standaloneBundle.mjs hydrate --platform "$ELECTRON_TARGET_PLATFORM" --arch "$ELECTRON_TARGET_ARCHS"
 
       - name: Install Electron dependencies

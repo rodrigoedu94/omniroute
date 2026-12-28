@@ -18,6 +18,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { sharpErrors } from "./linux-sharp.mjs";
 import { resolveWreqJsNativeBinding } from "./wreqJsNative.mjs";
 
 /** Scope prefixes whose members are install-machine-forked. */
@@ -107,8 +108,8 @@ export function hydratePlatformNatives({ standaloneNodeModules, sourceNodeModule
  * @returns {{ok: true} | {ok: false, errors: string[]}}
  */
 export function verifyBundledNatives({ nodeModulesDir, platform, arch }) {
-  const errors = [];
   const triple = platformTriple(platform, arch);
+  const errors = sharpErrors(nodeModulesDir, triple.dash);
 
   const sqlitePrebuild = path.join(
     nodeModulesDir,
