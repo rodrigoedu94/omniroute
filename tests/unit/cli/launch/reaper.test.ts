@@ -1,4 +1,4 @@
-// Tests for the gateway reaper (core/reaper.mjs): crash sweeping, external stop, adopt, spec parsing.
+// Tests for the gateway reaper (core/omniroute-reaper.mjs): crash sweeping, external stop, adopt, spec parsing.
 import { after, test } from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import {
   CORE,
+  FAKE,
   HERE,
   acquireOverrides,
   createPidTracker,
@@ -29,17 +30,16 @@ import {
   DEFAULT_SCAN_MS,
   gatewayChildEnv,
   parseReaperSpec,
-} from "../../../../bin/cli/launch/core/reaper.mjs";
+} from "../../../../bin/cli/launch/core/omniroute-reaper.mjs";
 import { nativeCoverageArgs } from "../../../_helpers/nativeCoverageArgs.ts";
 
 const gw = await import(pathToFileURL(join(CORE, "gateway.mjs")).href);
-const reaper = await import(pathToFileURL(join(CORE, "reaper.mjs")).href);
+const reaper = await import(pathToFileURL(join(CORE, "omniroute-reaper.mjs")).href);
 const stateMod = await import(pathToFileURL(join(CORE, "gateway", "state.mjs")).href);
 const leaseMod = await import(pathToFileURL(join(CORE, "lease.mjs")).href);
 
 const GATEWAY_URL = pathToFileURL(join(CORE, "gateway.mjs")).href;
 const CRASH_LAUNCHER = join(HERE, "crash-launcher.mjs");
-const FAKE_PATH = join(HERE, "fake-gateway.mjs");
 // The launcher fixture imports core/gateway.mjs, whose contract re-exports a .ts file. In the
 // coverage shard run, load it through the same tsx bridge as the CLI so its V8 layout matches.
 const LAUNCHER_ARGS = nativeCoverageArgs().length
@@ -130,7 +130,7 @@ test("a crashed launcher is swept: gateway stops once its lease is dead", async 
   const { dir, port, tracker } = await setup(t);
   const launcher = spawn(
     process.execPath,
-    [...LAUNCHER_ARGS, CRASH_LAUNCHER, GATEWAY_URL, dir, String(port), FAKE_PATH],
+    [...LAUNCHER_ARGS, CRASH_LAUNCHER, GATEWAY_URL, dir, String(port), FAKE],
     { stdio: ["ignore", "pipe", "inherit"] }
   );
   tracker.track(launcher.pid);
@@ -161,7 +161,7 @@ test("a frozen launcher (live pid, no heartbeat) is swept once its lease goes st
   const { dir, port, tracker } = await setup(t);
   const launcher = spawn(
     process.execPath,
-    [...LAUNCHER_ARGS, CRASH_LAUNCHER, GATEWAY_URL, dir, String(port), FAKE_PATH],
+    [...LAUNCHER_ARGS, CRASH_LAUNCHER, GATEWAY_URL, dir, String(port), FAKE],
     { stdio: ["ignore", "pipe", "inherit"] }
   );
   tracker.track(launcher.pid);

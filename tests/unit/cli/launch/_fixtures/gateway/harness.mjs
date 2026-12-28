@@ -4,11 +4,12 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const HERE = dirname(fileURLToPath(import.meta.url));
-export const FAKE = join(HERE, "fake-gateway.mjs");
+// Adoption checks the gateway identity after the original reaper dies.
+export const FAKE = join(HERE, "omniroute-fake-gateway.mjs");
 export const PROBE = join(HERE, "env-probe-gateway.mjs");
 export const CORE = join(HERE, "..", "..", "..", "..", "..", "..", "bin", "cli", "launch", "core");
 
@@ -190,7 +191,7 @@ export function acquireOverrides(extra = {}) {
   };
 }
 
-/** Pids whose command line mentions fake-gateway.mjs and the given needle (linux /proc). */
+/** Pids whose command line mentions omniroute-fake-gateway.mjs and the given needle (linux /proc). */
 export function fakeGatewayPids(needle) {
   const out = [];
   try {
@@ -198,7 +199,7 @@ export function fakeGatewayPids(needle) {
       if (!/^\d+$/.test(name)) continue;
       try {
         const cmd = readFileSync(`/proc/${name}/cmdline`, "utf8").replaceAll("\0", " ");
-        if (cmd.includes("fake-gateway.mjs") && cmd.includes(needle) && pidAlive(Number(name))) {
+        if (cmd.includes(basename(FAKE)) && cmd.includes(needle) && pidAlive(Number(name))) {
           out.push(Number(name));
         }
       } catch {}

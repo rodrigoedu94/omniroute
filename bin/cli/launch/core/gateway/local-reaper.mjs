@@ -22,13 +22,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   classifyPidIdentity,
+  isPidRunning,
   probePortFree,
   readPidFile,
   waitForServer,
 } from "../../../utils/pid.mjs";
 import { LaunchError } from "../../contract.mjs";
 import { createLease, pruneLeases, LEASE_HEARTBEAT_MS, LEASE_STALE_MS } from "../lease.mjs";
-import { REAPER_SPEC_ENV } from "../reaper.mjs";
+import { REAPER_SPEC_ENV, REAPER_TITLE } from "../omniroute-reaper.mjs";
 import { leaseHandle } from "./external-local.mjs";
 import {
   isOurProcessAlive,
@@ -52,7 +53,8 @@ import {
 } from "./state.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const REAPER_PATH = join(HERE, "..", "reaper.mjs");
+// The script name identifies the child before Node sets process.title.
+const REAPER_PATH = join(HERE, "..", "omniroute-reaper.mjs");
 const OMNIROUTE_BIN = join(HERE, "..", "..", "..", "..", "omniroute.mjs");
 const CLI_VERSION = process.env.npm_package_version || null;
 
@@ -69,11 +71,17 @@ function newGeneration() {
  * The serve pid files must not point at a different live gateway. The supervisor pid is the
  * stable identity (server/.pid changes on every supervisor restart), so it is compared first.
  */
-function serverMatches(g) {
-  const supervisorFile = readPidFile("supervisor");
+function serverMatches(g, read = readPidFile) {
+  const supervisorFile = read("supervisor");
   if (supervisorFile) return supervisorFile === g.supervisorPid;
-  const serverFile = readPidFile("server");
+  const serverFile = read("server");
   return !serverFile || serverFile === g.serverPid || serverFile === g.supervisorPid;
+}
+
+// A startup probe can run before serve replaces a dead predecessor's PID file.
+function runningPidFile(service) {
+  const pid = readPidFile(service);
+  return isPidRunning(pid) ? pid : null;
 }
 
 function spawnReaper(stateDir, spec) {
@@ -81,7 +89,8 @@ function spawnReaper(stateDir, spec) {
   try {
     logFd = openSync(statePaths(stateDir).log, "a", 0o600);
   } catch {}
-  const child = spawn(process.execPath, [REAPER_PATH], {
+  // A joiner can probe during a preload, before the entry script sets its title.
+  const child = spawn(process.execPath, [`--title=${REAPER_TITLE}`, REAPER_PATH], {
     detached: true,
     stdio: ["ignore", logFd, logFd],
     env: { ...process.env, [REAPER_SPEC_ENV]: JSON.stringify(spec) },
@@ -91,7 +100,7 @@ function spawnReaper(stateDir, spec) {
   child.on("error", () => {});
   child.unref();
   if (!child.pid) throw new LaunchError("Internal", "Could not start the gateway reaper");
-  return child.pid;
+  return child;
 }
 
 const LOG_TAIL_LINES = 5;
@@ -118,29 +127,47 @@ function gatewayLogTail(stateDir, lines = LOG_TAIL_LINES) {
     });
 }
 
-/**
- * Wait for readiness, but stop as soon as the gateway is gone: the reaper removes gateway.json
- * for its generation and exits when its child dies
- * (found in live testing: a missing server.js exits at once). Returns "ready", "timeout" or
- * "exited".
- */
-async function waitReadyOrExit(port, timeoutMs, { stateDir, generation, reaperPid, alive }) {
-  const gone = () => {
-    const g = readGatewayRecord(stateDir);
-    if (!g || g.generation !== generation) return true;
-    const pid = g.reaperPid ?? reaperPid;
-    return Number.isInteger(pid) && pid > 0 && !alive(pid);
-  };
+function currentGateway(ctx, state) {
+  const record = readGatewayRecord(ctx.stateDir);
+  return record?.generation === state.generation && record.port === ctx.port ? record : null;
+}
+
+// Only this child handle grants the launcher permission to stop a reaper.
+function ownsReaper(child, record) {
+  return record.reaperPid === child.pid && child.exitCode === null && child.signalCode === null;
+}
+
+// A supervisor outlives its workers. The reaper may not have recorded a new worker yet.
+function gatewayAlive(ctx, record, server) {
+  return serverMatches(record, runningPidFile) && ctx.alive(server);
+}
+
+function startupAlive(ctx, state) {
+  const record = currentGateway(ctx, state);
+  if (!record) return false;
+  // "keep" lets the reaper exit while the original gateway is still serving.
+  const server = record.supervisorPid || record.serverPid;
+  if (record.state === "kept" && server) return gatewayAlive(ctx, record, server);
+  const child = state.reaper;
+  if (!child) return ctx.alive(record.reaperPid);
+  if (record.reaperPid === child.pid) return ownsReaper(child, record);
+  // Another launcher adopted this generation. The retired PID can still be a zombie.
+  return (
+    record.state === "ready" && ctx.alive(record.reaperPid) && gatewayAlive(ctx, record, server)
+  );
+}
+
+async function waitReadyOrExit(ctx, state) {
   try {
-    const ready = await waitForServer(port, timeoutMs, {
-      onOutcome: (outcome) => {
-        if (outcome !== "ready" && gone()) throw EARLY_EXIT;
+    const ready = await waitForServer(ctx.port, ctx.startTimeoutMs, {
+      onOutcome: () => {
+        if (!startupAlive(ctx, state)) throw EARLY_EXIT;
       },
     });
     return ready ? "ready" : "timeout";
   } catch (error) {
     if (error !== EARLY_EXIT) throw error;
-    return (await probeHealth(localRootUrl(port))) ? "ready" : "exited";
+    return "exited";
   }
 }
 
@@ -276,7 +303,7 @@ function adoptGateway(ctx, g) {
   };
   const record = { ...g, state: "ready", reaperStartedAt: Date.now() };
   writeGatewayRecord(stateDir, record);
-  const reaperPid = spawnReaper(stateDir, spec);
+  const { pid: reaperPid } = spawnReaper(stateDir, spec);
   writeGatewayRecord(stateDir, { ...record, reaperPid });
   ctx.log(`adopted launcher gateway on port ${port} (new reaper ${reaperPid})`);
   return { owned: true, generation: record.generation, wait: false };
@@ -328,10 +355,10 @@ async function startGateway(ctx, g, d) {
   const generation = newGeneration();
   const record = newStartingRecord(generation, port);
   writeGatewayRecord(stateDir, record);
-  const reaperPid = spawnStartReaper(ctx, generation);
-  writeGatewayRecord(stateDir, { ...record, reaperPid });
-  ctx.log(`starting gateway on 127.0.0.1:${port} (reaper ${reaperPid})`);
-  return { owned: true, generation, wait: true, reaperPid, spawned: true };
+  const reaper = spawnStartReaper(ctx, generation);
+  writeGatewayRecord(stateDir, { ...record, reaperPid: reaper.pid });
+  ctx.log(`starting gateway on 127.0.0.1:${port} (reaper ${reaper.pid})`);
+  return { owned: true, generation, wait: true, reaper };
 }
 
 const ownedBy = (g, wait) => ({ owned: true, generation: g.generation, wait });
@@ -358,7 +385,7 @@ const OUTCOMES = {
       hint: "Start it with `omniroute serve`, or drop --no-start",
     });
   },
-  joinStarting: (_ctx, g) => ({ ...ownedBy(g, true), reaperPid: g.reaperPid }),
+  joinStarting: (_ctx, g) => ownedBy(g, true),
   start: (ctx, g, d) => startGateway(ctx, g, d),
 };
 
@@ -407,11 +434,10 @@ function throwExited(ctx, state) {
  * clean up).
  */
 async function stopSpawned(ctx, state) {
-  if (!state.spawned) return;
-  const g = readGatewayRecord(ctx.stateDir);
-  const reaperPid = g && g.generation === state.generation ? g.reaperPid : state.reaperPid;
-  if (!reaperPid) return;
-  await stopReaper(reaperPid, {
+  if (!state.reaper) return;
+  const record = currentGateway(ctx, state);
+  if (!isActive(record) || !ownsReaper(state.reaper, record)) return;
+  await stopReaper(state.reaper.pid, {
     classify: ctx.classify,
     stateDir: ctx.stateDir,
     generation: state.generation,
@@ -434,12 +460,7 @@ async function failTimeout(ctx, state) {
 /** Outside the lock, an owned gateway that is not ready yet is awaited. */
 async function awaitReadiness(ctx, state) {
   if (!state.owned || !state.wait) return;
-  const outcome = await waitReadyOrExit(ctx.port, ctx.startTimeoutMs, {
-    stateDir: ctx.stateDir,
-    generation: state.generation,
-    reaperPid: state.reaperPid,
-    alive: ctx.alive,
-  });
+  const outcome = await waitReadyOrExit(ctx, state);
   if (outcome === "exited") throwExited(ctx, state);
   if (outcome !== "ready") await failTimeout(ctx, state);
 }
