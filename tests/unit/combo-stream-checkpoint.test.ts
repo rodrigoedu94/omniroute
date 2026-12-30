@@ -252,14 +252,18 @@ test("stitchSuffix removes the exact anchor echo once and never normalizes", () 
   // Nothing delivered: the replacement is a whole answer.
   assert.equal(stitchSuffix("", "Uma resposta inteira."), "Uma resposta inteira.");
   assert.equal(stitchSuffix("  ", "   "), null);
-  assert.equal(stitchSuffix("A", "A Ana chegou."), " Ana chegou.");
-  assert.equal(stitchSuffix("#", "## Título"), "# Título");
-  assert.equal(stitchSuffix("1", "11:30."), "1:30.");
-  assert.equal(stitchSuffix("*", "**Aviso**"), "*Aviso**");
-  assert.equal(stitchSuffix("**", "****"), "**");
-  assert.equal(stitchSuffix("11", "1111."), "11.");
+  const afterStall = (prefix: string, reply: string) => stitchSuffix(prefix, reply, true);
+  assert.equal(afterStall("A", "A Ana chegou."), " Ana chegou.");
+  assert.equal(afterStall("#", "## Título"), "# Título");
+  assert.equal(afterStall("1", "11:30."), "1:30.");
+  assert.equal(afterStall("*", "**Aviso**"), "*Aviso**");
+  assert.equal(afterStall("**", "****"), "**");
+  assert.equal(afterStall("11", "1111."), "11.");
+  assert.equal(afterStall("La ", "La La Land é um filme."), "La Land é um filme.");
+  assert.equal(afterStall("Bora", "Bora Bora"), " Bora");
+  assert.equal(afterStall("O céu é az", "O céu é azO céu é azul."), null);
   const anchor = " " + "x".repeat(63);
-  assert.equal(stitchSuffix("prefix" + anchor, anchor + anchor + " fim."), null);
+  assert.equal(afterStall("prefix" + anchor, anchor + anchor + " fim."), null);
 });
 
 test("makeCheckpointRequest after-cut quotes the text, the anchor and the draft as JSON data", async () => {
@@ -521,18 +525,6 @@ test("wrapper: usage from the replacement arrives once, in the first identity", 
 });
 
 const refusals: Array<[string, () => Response | Promise<Response | null>, string]> = [
-  [
-    "a repeated anchor",
-    () =>
-      sse(
-        source([
-          replacementContent("A resposta começa aqui 🌱 A resposta começa aqui 🌱 e continua."),
-          replacementStop,
-          DONE,
-        ]).stream
-      ),
-    "anchor-mismatch",
-  ],
   [
     "an anchor that does not match",
     () => sse(source([replacementContent("Outra coisa."), replacementStop, DONE]).stream),
@@ -1107,22 +1099,27 @@ test("partial output: cancelling a stalled SSE stream never starts the backup", 
   assert.equal(primary.state.cancels, 1);
 });
 
-test("partial output: a failed SSE replacement surfaces the timeout after the prefix", async (t) => {
-  process.env[FLAG] = "true";
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  const { response } = await run(
-    ({ model }) =>
-      model === a
-        ? sse(source([content("Sala 2")], "stall").stream)
-        : new Response(null, { status: 503 }),
-    { config: bounded }
-  );
-  const reader = response.body!.getReader();
-  assert.equal(decoder.decode((await reader.read()).value), content("Sala 2"));
-  const failure = assert.rejects(reader.read(), /combo-per-model-timeout/);
-  t.mock.timers.tick(75_000);
-  await failure;
-});
+for (const failureMode of ["unavailable", "a repeated anchor"]) {
+  test(`partial output: SSE replacement with ${failureMode} surfaces the timeout after the prefix`, async (t) => {
+    process.env[FLAG] = "true";
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const { response } = await run(
+      ({ model }) => {
+        if (model === a) return sse(source([content("Sala 2")], "stall").stream);
+        if (failureMode === "unavailable") return new Response(null, { status: 503 });
+        return sse(
+          source([replacementContent("Sala 2 Sala 2 às dez."), replacementStop, DONE]).stream
+        );
+      },
+      { config: bounded }
+    );
+    const reader = response.body!.getReader();
+    assert.equal(decoder.decode((await reader.read()).value), content("Sala 2"));
+    const failure = assert.rejects(reader.read(), /combo-per-model-timeout/);
+    t.mock.timers.tick(75_000);
+    await failure;
+  });
+}
 
 function sentCheckpoint(dispatch: Dispatch) {
   const messages = dispatch.body.messages as Array<{ role: string; content: string }>;

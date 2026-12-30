@@ -99,13 +99,14 @@ function commonPrefixLength(a: string, b: string): number {
   return i;
 }
 
-function repeatsAtSeam(rest: string, prefix: string): boolean {
-  // A single character, digits or Markdown markers can repeat within the same token.
-  if (/^.$/su.test(prefix) || !/\p{L}/u.test(prefix)) return false;
-  const start = rest.indexOf(prefix);
-  if (start < 0 || rest.slice(0, start).trim()) return false;
-  const after = rest.slice(start + prefix.length);
-  return !/[\p{L}\p{M}\p{N}]$/u.test(prefix) || !/^[\p{L}\p{M}\p{N}]/u.test(after);
+// A single word or marker may legitimately repeat ("Bora Bora", "##"). Only
+// reject a second exact phrase or the full trailing window of a longer answer.
+function repeatsPhrase(rest: string, anchor: string, prefix: string): boolean {
+  if (anchor === prefix && !/\s/u.test(anchor)) return false;
+  return [anchor, prefix].some((text) => {
+    const start = rest.indexOf(text);
+    return start >= 0 && !rest.slice(0, start).trim();
+  });
 }
 
 /**
@@ -115,14 +116,18 @@ function repeatsAtSeam(rest: string, prefix: string): boolean {
  * space the client already has after the anchor is not repeated. With no delivered text the
  * replacement is a whole answer.
  */
-export function stitchSuffix(delivered: string, replacement: string): string | null {
+export function stitchSuffix(
+  delivered: string,
+  replacement: string,
+  afterStall = false
+): string | null {
   let suffix = replacement;
   if (delivered.trim().length > 0) {
     const anchor = anchorOf(delivered);
     if (!replacement.startsWith(anchor)) return null;
     const rest = replacement.slice(anchor.length);
     const prefix = delivered.trimEnd();
-    if (repeatsAtSeam(rest, anchor) || repeatsAtSeam(rest, prefix)) return null;
+    if (afterStall && repeatsPhrase(rest, anchor, prefix)) return null;
     const gap = delivered.slice(prefix.length);
     suffix = rest.slice(commonPrefixLength(rest, gap));
   }
@@ -587,7 +592,11 @@ class CheckpointStream {
     const read = await readReplacement(opened.response, signal, this.options.maxReplacementBytes);
     if (signal.aborted) return { kind: "refused", reason: stopped() };
     if (read.kind === "refused") return { kind: "refused", reason: read.reason };
-    const suffix = stitchSuffix(checkpoint.text, read.replacement.text);
+    const suffix = stitchSuffix(
+      checkpoint.text,
+      read.replacement.text,
+      this.idleError !== undefined
+    );
     if (suffix === null) {
       const anchored = checkpointHasAnswerText(checkpoint);
       return { kind: "refused", reason: anchored ? "anchor-mismatch" : "no-useful-suffix" };
