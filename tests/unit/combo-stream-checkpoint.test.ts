@@ -1035,6 +1035,11 @@ test("partial output: a stalled SSE stream resumes once without repeating delive
     ({ model }) => (model === a ? sse(primary.stream) : sse(source(replacementFrames).stream)),
     { config: bounded }
   );
+  // A slow client has not drained the first chunk yet. No upstream read is pending.
+  await nextTurn();
+  t.mock.timers.tick(80_000);
+  await nextTurn();
+  assert.equal(primary.state.cancels, 0);
   const pending = readClient(response);
   await nextTurn();
   t.mock.timers.tick(74_999);
@@ -1089,9 +1094,11 @@ for (const progress of ["text", "encrypted", "signature"]) {
     }
     upstream.enqueue(encoder.encode(content(" começa aqui 🌱")));
     await nextTurn();
-    t.mock.timers.tick(60_000);
-    upstream.enqueue(encoder.encode(": ping\n\n"));
-    await nextTurn();
+    for (const count of [1, 3]) {
+      t.mock.timers.tick(30_000);
+      upstream.enqueue(encoder.encode(": ping\n\n".repeat(count)));
+      await nextTurn();
+    }
     assert.equal(dispatched.length, 1);
     t.mock.timers.tick(15_000);
     await nextTurn();

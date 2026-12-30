@@ -300,6 +300,13 @@ class CheckpointStream {
   ) {
     this.reader = source.getReader();
     this.idle = createStallWatchdog(options.idleTimeoutMs ?? 0, () => {
+      // Check demand only at expiry. A burst of pings can briefly fill the queue
+      // even for a draining client, and must not restart the clock on every pull.
+      if (this.enqueued) {
+        this.idle.pause();
+        this.idle.arm();
+        return;
+      }
       this.idleError = new Error(COMBO_PER_MODEL_TIMEOUT_REASON);
       // Cancelling settles the pending read as EOF. Keep the failure if resumption fails.
       void this.reader.cancel(this.idleError).catch(() => undefined);
@@ -343,7 +350,6 @@ class CheckpointStream {
     while (!this.finished && !this.cancelled && !this.enqueued) {
       await this.step(controller);
     }
-    if ((controller.desiredSize ?? 0) <= 0) this.idle.pause();
   }
 
   private async step(controller: Controller): Promise<void> {
