@@ -1061,7 +1061,12 @@ for (const clientDelay of [74_000, 80_000]) {
   });
 }
 
-for (const progress of ["text", "encrypted", "signature"]) {
+for (const [progress, detail] of Object.entries({
+  text: null,
+  encrypted: { type: "reasoning.encrypted", data: "opaque" },
+  signature: { type: "reasoning.text", signature: "signed" },
+  reasoning: { type: "reasoning.text", text: "Analisando" },
+})) {
   test(`partial output: SSE ${progress} progress restarts the idle budget`, async (t) => {
     process.env[FLAG] = "true";
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
@@ -1079,11 +1084,7 @@ for (const progress of ["text", "encrypted", "signature"]) {
     const pending = readClient(response);
     await nextTurn();
     t.mock.timers.tick(60_000);
-    if (progress !== "text") {
-      const detail =
-        progress === "encrypted"
-          ? { type: "reasoning.encrypted", data: "opaque" }
-          : { type: "reasoning.text", signature: "signed" };
+    if (detail) {
       upstream.enqueue(encoder.encode(first({ reasoning_details: [detail] })));
       await nextTurn();
       t.mock.timers.tick(20_000);

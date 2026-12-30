@@ -391,7 +391,7 @@ function hasGeminiReasoningProgress(payload: Record<string, unknown>): boolean {
   });
 }
 
-export function hasChatReasoningDetailProgress(details: unknown): boolean {
+function hasChatReasoningDetailProgress(details: unknown): boolean {
   return (
     Array.isArray(details) &&
     details.some((detail) => {
@@ -400,6 +400,11 @@ export function hasChatReasoningDetailProgress(details: unknown): boolean {
       return detail.type === "reasoning.text" && hasNonEmptyString(detail.signature);
     })
   );
+}
+
+/** Signed and encrypted reasoning signals progress even without readable output. */
+export function hasChatDeltaProgress(delta: Record<string, unknown>): boolean {
+  return hasUsefulValue(delta) || hasChatReasoningDetailProgress(delta.reasoning_details);
 }
 
 function hasChatReasoningProgress(payload: Record<string, unknown>): boolean {
