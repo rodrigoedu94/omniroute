@@ -61,6 +61,10 @@ export const handleGoogleCloudTranscription = audioAdapter(
     const { results = [], totalBilledTime } = await res.json();
     const parts = results.map((result) => textField(result.alternatives?.[0]?.transcript));
     // The billed time comes as "15s".
-    return transcriptResponse(parts.filter(Boolean).join(" "), Number.parseFloat(totalBilledTime));
+    return transcriptResponse(
+      request,
+      parts.filter(Boolean).join(" "),
+      Number.parseFloat(totalBilledTime)
+    );
   }
 );

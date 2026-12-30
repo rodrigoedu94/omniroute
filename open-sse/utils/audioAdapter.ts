@@ -218,8 +218,29 @@ export function refuseSubtitles({ providerConfig, formData }: TranscriptionReque
   }
 }
 
+const transcriptDurations = new WeakMap<Response, { type: string; seconds: number }>();
+
+export function transcriptDuration(response: Response) {
+  return transcriptDurations.get(response);
+}
+
 /** The transcript as OpenAI answers it, with the seconds of audio billed when they are known. */
-export function transcriptResponse(text: unknown, seconds?: number): Response {
-  const usage = Number.isFinite(seconds) ? { type: "duration", seconds } : undefined;
-  return Response.json({ text: textField(text) ?? "", usage }, { headers: { ...CORS_HEADERS } });
+export function transcriptResponse(
+  { formData }: TranscriptionRequest,
+  value: unknown,
+  seconds?: number
+): Response {
+  const text = textField(value) ?? "";
+  const usage =
+    typeof seconds === "number" && Number.isFinite(seconds)
+      ? { type: "duration", seconds }
+      : undefined;
+  if (textField(formData.get("response_format"))?.toLowerCase() !== "text") {
+    return Response.json({ text, usage }, { headers: { ...CORS_HEADERS } });
+  }
+  const response = new Response(text, {
+    headers: { ...CORS_HEADERS, "Content-Type": "text/plain; charset=utf-8" },
+  });
+  if (usage) transcriptDurations.set(response, usage);
+  return response;
 }

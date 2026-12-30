@@ -19,6 +19,7 @@ import {
 import { resolveDynamicAudioProviders } from "@/app/api/v1/_shared/audioProviderNodes";
 import { rejectRetiredModelProvider } from "@/app/api/v1/_shared/retiredProvider";
 import { errorResponse } from "@omniroute/open-sse/utils/error.ts";
+import { transcriptDuration } from "@omniroute/open-sse/utils/audioAdapter.ts";
 import { HTTP_STATUS } from "@omniroute/open-sse/config/constants.ts";
 import { getCombinedModelAliases } from "@/sse/services/model";
 import { resolveModel } from "@omniroute/open-sse/services/wildcardRouter.ts";
@@ -64,7 +65,7 @@ export async function peekDurationUsage(
 ): Promise<{ type?: string; seconds?: number } | undefined> {
   try {
     const contentType = response.headers.get("content-type") || "";
-    if (!contentType.includes("application/json")) return undefined;
+    if (!contentType.includes("application/json")) return transcriptDuration(response);
     const parsed = (await response.clone().json()) as { usage?: unknown } | null;
     const usage = parsed && typeof parsed === "object" ? parsed.usage : null;
     if (usage && typeof usage === "object" && (usage as { type?: unknown }).type === "duration") {
@@ -78,7 +79,9 @@ export async function peekDurationUsage(
 
 async function peekBillingUsage(response: Response): Promise<Record<string, unknown>> {
   try {
-    if (!response.headers.get("content-type")?.includes("application/json")) return {};
+    if (!response.headers.get("content-type")?.includes("application/json")) {
+      return normalizeMediaUsage(transcriptDuration(response));
+    }
     const parsed = await response.clone().json();
     return normalizeMediaUsage(parsed?.usage ?? { seconds: parsed?.duration });
   } catch {

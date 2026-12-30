@@ -38,12 +38,17 @@ export function getKnownToolLimit(provider: string | null | undefined): number |
 }
 
 export function getEffectiveToolLimit(provider: string | null | undefined): number {
-  return getKnownToolLimit(provider) ?? DEFAULT_LIMIT;
+  if (!provider) return DEFAULT_LIMIT;
+  return (
+    PROVIDER_TOOL_LIMITS[provider] ??
+    Math.min(DEFAULT_LIMIT, getDetectedLimit(provider) ?? DEFAULT_LIMIT)
+  );
 }
 
 export function setDetectedToolLimit(provider: string, limit: number): void {
-  const current = getEffectiveToolLimit(provider);
-  if (limit < current) {
+  if (!Number.isInteger(limit) || limit <= 0) return;
+  const current = getDetectedLimit(provider);
+  if (current === null || limit < current) {
     DETECTED_LIMITS.set(provider, { limit, timestamp: Date.now() });
   }
 }
@@ -97,7 +102,7 @@ export function learnToolLimitFromError(
   const limit = parseToolLimitFromError(message);
   if (limit === null) return;
   setDetectedToolLimit(provider, limit);
-  if (getKnownToolLimit(provider) === limit) {
+  if (getDetectedLimit(provider) === limit) {
     log?.info?.("TOOL_LIMIT", `Detected tool limit ${limit} for ${provider}`);
   }
 }

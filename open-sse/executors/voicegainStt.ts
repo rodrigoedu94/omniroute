@@ -27,5 +27,5 @@ export const handleVoicegainTranscription = audioAdapter(async (request: Transcr
   if (!["MATCH", "NOMATCH", "NOINPUT"].includes(result.status)) {
     throw new AudioAdapterError(502, "voicegain could not transcribe the audio");
   }
-  return transcriptResponse(result.alternatives?.[0]?.utterance);
+  return transcriptResponse(request, result.alternatives?.[0]?.utterance);
 });

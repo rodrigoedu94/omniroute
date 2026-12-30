@@ -280,23 +280,12 @@ function truncateToolList(
     return bodyToSend;
   }
 
-  const knownLimit = getKnownToolLimit(provider);
-  if (knownLimit !== null) {
-    if (bodyToSend.tools.length > knownLimit) {
-      bodyToSend = applyToolCap(bodyToSend, bodyToSend.tools, knownLimit, provider, log);
-    }
-    return bodyToSend;
-  }
-
-  if (bypassDefaultToolLimit === true) return bodyToSend;
-  // The Anthropic Messages API has no tool-count limit: the generic default cap is meant
-  // for OpenAI-style providers and silently dropped Claude Code built-ins (#18120).
-  // Documented or learned limits (handled above) still apply.
-  if (targetFormat === FORMATS.CLAUDE) return bodyToSend;
-
-  const effectiveToolLimit = getEffectiveToolLimit(provider);
-  if (bodyToSend.tools.length > effectiveToolLimit) {
-    bodyToSend = applyToolCap(bodyToSend, bodyToSend.tools, effectiveToolLimit, provider, log);
+  const limit =
+    bypassDefaultToolLimit || targetFormat === FORMATS.CLAUDE
+      ? getKnownToolLimit(provider)
+      : getEffectiveToolLimit(provider);
+  if (limit !== null && bodyToSend.tools.length > limit) {
+    bodyToSend = applyToolCap(bodyToSend, bodyToSend.tools, limit, provider, log);
   }
   return bodyToSend;
 }

@@ -98,7 +98,7 @@ async function waitForText(
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
     const reply = await askAboutTask(request, url, headers);
     if (!reply) continue;
-    if (reply.code === READY) return transcriptResponse(reply.result);
+    if (reply.code === READY) return transcriptResponse(request, reply.result);
     if (reply.code !== WAITING) throw speechflowError(reply);
   }
   throw new AudioAdapterError(504, "speechflow transcription timed out after 120s");

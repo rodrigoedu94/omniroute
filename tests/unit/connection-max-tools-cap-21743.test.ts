@@ -8,7 +8,7 @@ const DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omni-21743-"));
 process.env.DATA_DIR = DIR;
 
 const { prepareUpstreamBody } = await import("../../open-sse/handlers/chatCore/upstreamBody.ts");
-const { setDetectedToolLimit, clearDetectedLimits } =
+const { setDetectedToolLimit, clearDetectedLimits, learnToolLimitFromError } =
   await import("../../open-sse/services/toolLimitDetector.ts");
 const core = await import("../../src/lib/db/core.ts");
 
@@ -97,6 +97,17 @@ test("#21743: limit detected from upstream 400 still caps a connection whose dec
   const toolLimitWarns = warns.filter((w) => w.includes("TOOL_LIMIT"));
   assert.equal(toolLimitWarns.length, 1);
   assert.match(toolLimitWarns[0], /Truncated 171 tools to 100/);
+});
+
+test("a learned cap above 128 constrains an explicit limit without raising the default", async () => {
+  const provider = "openai-compatible-chat-vllm";
+  const tools = makeTools(240);
+  const declared = { maxTools: 256 };
+  assert.equal((await run(tools, provider, "openai", declared)).tools.length, 240);
+  learnToolLimitFromError(provider, 400, "Too many tools. Maximum 200");
+  assert.equal((await run(tools, provider, "openai", declared)).tools.length, 200);
+  assert.equal((await run(tools, provider)).tools.length, 128);
+  assert.equal((await run(tools, provider, "claude")).tools.length, 200);
 });
 
 test("#21743: without maxTools or invalid values, behavior is byte-identical to default cap and exemptions", async () => {

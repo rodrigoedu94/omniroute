@@ -264,6 +264,41 @@ test("Google Cloud transcription failures keep only what is safe to show", (t) =
 const voicegain = (fields: Record<string, string> = {}) =>
   transcribe({ model: "voicegain/VoiceGain-omega", ...fields });
 
+for (const [model, replies] of [
+  [
+    "google-cloud-speech/cloud-speech-to-text-v1",
+    [{ results: [{ alternatives: [{ transcript: "olá" }] }], totalBilledTime: "15s" }],
+  ],
+  [
+    "voicegain/VoiceGain-omega",
+    [{ result: { status: "MATCH", alternatives: [{ utterance: "olá" }] } }],
+  ],
+  [
+    "speechflow/speechflow-asr",
+    [
+      { code: 10000, taskId: "t" },
+      { code: 11000, result: "olá" },
+    ],
+  ],
+] as const) {
+  test(`${model} honors response_format=text`, async (t) => {
+    mockUpstream(t, ...replies.map((reply) => Response.json(reply)));
+    const res = await transcribe(
+      { model, response_format: "text" },
+      { apiKey: "voice-unit-id:secret" }
+    );
+    assert.equal(res.status, 200);
+    const { peekDurationUsage } =
+      await import("../../src/app/api/v1/audio/transcriptions/route.ts");
+    assert.deepEqual(
+      await peekDurationUsage(res),
+      model.startsWith("google-cloud-speech/") ? { type: "duration", seconds: 15 } : undefined
+    );
+    assert.equal(await res.text(), "olá");
+    assert.match(res.headers.get("content-type") ?? "", /^text\/plain\b/);
+  });
+}
+
 test("Voicegain transcribes in one request and reads the first alternative", async (t) => {
   const calls = mockUpstream(
     t,
