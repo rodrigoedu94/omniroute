@@ -313,6 +313,30 @@ test("loadAllowlist: MPL-2.0 packages have registered exceptions or allowed expr
 // Integration: real allowlist correctly classifies known packages
 // ---------------------------------------------------------------------------
 
+test("integration: Linux ARM64 libvips requires the reviewed version and license", () => {
+  const policy = loadAllowlist();
+  const name = "@img/sharp-libvips-linux-arm64";
+  const reviewed = `${name}@1.3.5`;
+  const lgpl = "LGPL-3.0-or-later";
+  assert.equal(classifyLicense(reviewed, lgpl, policy).status, "exception");
+
+  for (const pkg of [
+    name,
+    `${name}@1.3.4`,
+    `${name}@1.3.6`,
+    "@img/sharp-libvips-linuxmusl-arm64@1.3.5",
+  ]) {
+    assert.equal(classifyLicense(pkg, lgpl, policy).status, "denied", pkg);
+  }
+  for (const license of ["LGPL-3.0-only", "UNKNOWN", "MIT"]) {
+    assert.equal(classifyLicense(reviewed, license, policy).status, "denied", license);
+  }
+  assert.equal(
+    classifyLicense("@img/sharp-libvips-linux-x64@1.3.5", lgpl, policy).status,
+    "exception"
+  );
+});
+
 test("integration: classifyLicense passes MIT packages against real allowlist", () => {
   const allowlist = loadAllowlist();
   const result = classifyLicense("lodash@4.17.21", "MIT", allowlist);
