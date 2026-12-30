@@ -99,15 +99,32 @@ test("#21743: limit detected from upstream 400 still caps a connection whose dec
   assert.match(toolLimitWarns[0], /Truncated 171 tools to 100/);
 });
 
-test("a learned cap above 128 constrains an explicit limit without raising the default", async () => {
+for (const message of [
+  "Too many tools. Maximum 200",
+  "Tool limit: 200",
+  "240 tools have been provided but maximum is 200",
+  "Tools exceeded: 200",
+  "Tool\tlimit is 200",
+]) {
+  test(`a 400 caps the next request without raising the default: ${message}`, async () => {
+    const provider = "openai-compatible-chat-vllm";
+    const tools = makeTools(240);
+    const declared = { maxTools: 256 };
+    assert.equal((await run(tools, provider, "openai", declared)).tools.length, 240);
+    learnToolLimitFromError(provider, 400, message);
+    assert.equal((await run(tools, provider, "openai", declared)).tools.length, 200);
+    assert.equal((await run(tools, provider)).tools.length, 128);
+    assert.equal((await run(tools, provider, "claude")).tools.length, 200);
+  });
+}
+
+test("unrelated counts and non-400 errors leave an explicit tool limit alone", async () => {
   const provider = "openai-compatible-chat-vllm";
-  const tools = makeTools(240);
-  const declared = { maxTools: 256 };
-  assert.equal((await run(tools, provider, "openai", declared)).tools.length, 240);
-  learnToolLimitFromError(provider, 400, "Too many tools. Maximum 200");
-  assert.equal((await run(tools, provider, "openai", declared)).tools.length, 200);
-  assert.equal((await run(tools, provider)).tools.length, 128);
-  assert.equal((await run(tools, provider, "claude")).tools.length, 200);
+  learnToolLimitFromError(provider, 400, "Tool limit reached, retry after 30 seconds");
+  learnToolLimitFromError(provider, 400, "Invalid tool name: maximum length is 64 characters");
+  learnToolLimitFromError(provider, 429, "Tool limit: 200");
+  const out = await run(makeTools(240), provider, "openai", { maxTools: 256 });
+  assert.equal(out.tools.length, 240);
 });
 
 test("#21743: without maxTools or invalid values, behavior is byte-identical to default cap and exemptions", async () => {
