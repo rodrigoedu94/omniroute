@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 // Every setting this file changes, with the value to put back when it ends (`test:unit:fast` runs
 // all files in one process).
@@ -882,6 +883,7 @@ type Dispatch = {
   model: string;
   body: Record<string, unknown>;
   signal: AbortSignal | null;
+  onFirstOutput?: () => void;
 };
 
 async function run(
@@ -916,7 +918,7 @@ async function run(
     handleSingleModel: async (
       body: Record<string, unknown>,
       model: string,
-      target?: { modelAbortSignal?: AbortSignal | null }
+      target?: import("../../open-sse/services/combo/types.ts").SingleModelTarget
     ) => {
       const dispatch = {
         model,
@@ -924,7 +926,7 @@ async function run(
         signal: target?.modelAbortSignal ?? null,
       };
       dispatched.push(dispatch);
-      return handler({ ...dispatch, body });
+      return handler({ ...dispatch, body, onFirstOutput: target?.comboFirstOutput?.onFirstOutput });
     },
     log: { info: sink, warn: sink, error: sink, debug: sink },
   } as Options);
@@ -938,6 +940,83 @@ const replacementFrames = [
   replacementStop,
   DONE,
 ];
+
+const bounded = {
+  targetTimeoutMs: 75_000,
+  comboTimeoutMs: 165_000,
+  maxGlobalAttempts: 2,
+  boundNonStreamGeneration: true,
+  streamCheckpointIdleMs: 75_000,
+};
+
+for (const stalledBackup of [false, true]) {
+  test(`partial output: non-stream fallback with stalled backup = ${stalledBackup}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const attempts: string[] = [];
+    const aborted: string[] = [];
+    const pending = run(
+      async ({ model, signal, onFirstOutput }) => {
+        attempts.push(model);
+        if (model === b && !stalledBackup) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          return Response.json({ choices: [{ message: { content: "Sala 2 às 10h." } }] });
+        }
+        onFirstOutput!();
+        return new Promise<Response>((resolve) => {
+          signal!.addEventListener(
+            "abort",
+            () => {
+              aborted.push(model);
+              resolve(new Response(null, { status: 499 }));
+            },
+            { once: true }
+          );
+        });
+      },
+      { body: { stream: false }, config: bounded }
+    );
+    await nextTurn();
+    t.mock.timers.tick(74_999);
+    await nextTurn();
+    assert.deepEqual(attempts, [a]);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.deepEqual(attempts, [a, b]);
+    t.mock.timers.tick(stalledBackup ? 75_000 : 5000);
+    const { response } = await pending;
+    assert.deepEqual(aborted, stalledBackup ? [a, b] : [a]);
+    assert.equal(response.status, stalledBackup ? 504 : 200);
+    if (!stalledBackup)
+      assert.equal((await response.json()).choices[0].message.content, "Sala 2 às 10h.");
+  });
+}
+
+test("partial output: a stalled SSE stream resumes once without repeating delivered text", async (t) => {
+  process.env[FLAG] = "true";
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const primary = source(PREFIX, "stall");
+  const { response, dispatched, logs } = await run(
+    ({ model }) => (model === a ? sse(primary.stream) : sse(source(replacementFrames).stream)),
+    { config: bounded }
+  );
+  const pending = readClient(response);
+  await nextTurn();
+  t.mock.timers.tick(74_999);
+  await nextTurn();
+  assert.equal(dispatched.length, 1);
+  t.mock.timers.tick(1);
+  await nextTurn();
+  assert.deepEqual(
+    dispatched.map((d) => d.model),
+    [a, b]
+  );
+  const client = await pending;
+  assert.equal(primary.state.cancels, 1);
+  assert.equal(client.text, "A resposta começa aqui 🌱 e continua.");
+  assert.equal(client.doneCount, 1);
+  assert.equal(dispatched[1].body[UPSTREAM_ONLY], true);
+  assert.doesNotMatch(logs.join("\n"), /A resposta começa|Primeiro verifico/);
+});
 
 function sentCheckpoint(dispatch: Dispatch) {
   const messages = dispatch.body.messages as Array<{ role: string; content: string }>;
