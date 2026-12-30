@@ -101,7 +101,10 @@ export function createStallWatchdog(
     resume: () => {
       if (!paused) return;
       paused = false;
-      if (armed) start();
+      if (!armed) return;
+      // All interval ticks may have landed during backpressure.
+      if (elapsed >= stallTimeoutMs) fire();
+      else start();
     },
   };
 }
