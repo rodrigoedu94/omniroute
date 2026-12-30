@@ -102,7 +102,7 @@ function commonPrefixLength(a: string, b: string): number {
 // A single word or marker may legitimately repeat ("Bora Bora", "##"). Only
 // reject a second exact phrase or the full trailing window of a longer answer.
 function repeatsPhrase(rest: string, anchor: string, prefix: string): boolean {
-  if (anchor === prefix && !/\s/u.test(anchor)) return false;
+  if (anchor === prefix && !/\s/u.test(anchor.trim())) return false;
   return [anchor, prefix].some((text) => {
     const start = rest.indexOf(text);
     return start >= 0 && !rest.slice(0, start).trim();

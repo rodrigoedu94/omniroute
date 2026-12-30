@@ -260,6 +260,9 @@ test("stitchSuffix removes the exact anchor echo once and never normalizes", () 
   assert.equal(afterStall("**", "****"), "**");
   assert.equal(afterStall("11", "1111."), "11.");
   assert.equal(afterStall("La ", "La La Land é um filme."), "La Land é um filme.");
+  assert.equal(afterStall(" La ", " La La Land é um filme."), "La Land é um filme.");
+  assert.equal(afterStall("\nBora", "\nBora Bora"), " Bora");
+  assert.equal(afterStall(" A", " A Ana chegou."), " Ana chegou.");
   assert.equal(afterStall("Bora", "Bora Bora"), " Bora");
   assert.equal(afterStall("O céu é az", "O céu é azO céu é azul."), null);
   const anchor = " " + "x".repeat(63);
