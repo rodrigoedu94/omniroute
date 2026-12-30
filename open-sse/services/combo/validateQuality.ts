@@ -985,15 +985,11 @@ export async function validateResponseQuality(
             else controller.close();
           }
         },
-        ...(managesReader
-          ? {
-              cancel(reason: unknown) {
-                replayCancelled = true;
-                carriedRead = undefined;
-                cancelPeekReader(reason);
-              },
-            }
-          : {}),
+        cancel(reason: unknown) {
+          replayCancelled = true;
+          carriedRead = undefined;
+          cancelPeekReader(reason);
+        },
       });
       return new Response(stream, {
         status: response.status,

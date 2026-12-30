@@ -34,7 +34,8 @@ import type { HandleSingleModel, SingleModelTarget, ComboLogger } from "./types.
  * A non-streamed target only returns once its whole answer is assembled, so the budget would cut
  * any answer that takes longer to write. The dispatch reports the upstream's first output through
  * `hook.onFirstOutput` (nonStreamFirstOutput.ts); from then on the target is writing, not
- * stalled, and the timer stops. If that account then fails and another account is tried for the
+ * stalled, and the timer stops unless the combo bounds the whole generation.
+ * If that account then fails and another account is tried for the
  * same target, `hook.onAttemptStart` re-arms the full budget until the new attempt's own first
  * output. A streamed target returns at its headers and is held by gateFirstOutput instead.
  */
@@ -49,6 +50,7 @@ function getTargetConnectionId(target?: SingleModelTarget): string | null {
 
 function createTargetBudget(opts: {
   timeoutMs: number;
+  boundNonStreamGeneration?: boolean;
   modelStr: string;
   startedAt: number;
   log: ComboLogger;
@@ -71,7 +73,7 @@ function createTargetBudget(opts: {
   arm();
   const hook: ComboFirstOutputHook = {
     onFirstOutput: () => {
-      if (expired || settled || firstOutputAt) return;
+      if (opts.boundNonStreamGeneration || expired || settled || firstOutputAt) return;
       firstOutputAt = Date.now();
       clearTimeout(timeoutId);
       opts.log.info(
@@ -391,6 +393,7 @@ function incompatibleMediaResponse(
 export function buildTargetTimeoutRunner(deps: {
   handleSingleModel: HandleSingleModel;
   comboTargetTimeoutMs: number;
+  boundNonStreamGeneration?: boolean;
   log: ComboLogger;
   resolveTargetTimeoutMs?: (
     target?: SingleModelTarget
@@ -466,6 +469,7 @@ export function buildTargetTimeoutRunner(deps: {
     });
     const budget = createTargetBudget({
       timeoutMs: effectiveTimeoutMs,
+      boundNonStreamGeneration: deps.boundNonStreamGeneration,
       modelStr,
       startedAt,
       log,

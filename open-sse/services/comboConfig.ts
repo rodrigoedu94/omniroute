@@ -201,6 +201,8 @@ const DEFAULT_COMBO_CONFIG = {
   // aggregated error diagnostics is returned. Backward-compatible: 0 preserves the
   // legacy unlimited-iteration behavior.
   comboTimeoutMs: 0,
+  boundNonStreamGeneration: false,
+  streamCheckpointIdleMs: 0,
   shadowRouting: {
     enabled: false,
     targets: [],

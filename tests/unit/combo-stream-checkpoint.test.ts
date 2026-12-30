@@ -514,6 +514,18 @@ test("wrapper: usage from the replacement arrives once, in the first identity", 
 
 const refusals: Array<[string, () => Response | Promise<Response | null>, string]> = [
   [
+    "a repeated anchor",
+    () =>
+      sse(
+        source([
+          replacementContent("A resposta começa aqui 🌱 A resposta começa aqui 🌱 e continua."),
+          replacementStop,
+          DONE,
+        ]).stream
+      ),
+    "anchor-mismatch",
+  ],
+  [
     "an anchor that does not match",
     () => sse(source([replacementContent("Outra coisa."), replacementStop, DONE]).stream),
     "anchor-mismatch",
@@ -991,6 +1003,33 @@ for (const stalledBackup of [false, true]) {
   });
 }
 
+test("partial output: cancelling a non-stream request stops the primary without fallback", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const client = new AbortController();
+  const pending = run(
+    ({ signal, onFirstOutput }) => {
+      onFirstOutput!();
+      return new Promise<Response>((resolve) => {
+        signal!.addEventListener("abort", () => resolve(new Response(null, { status: 499 })), {
+          once: true,
+        });
+      });
+    },
+    { body: { stream: false }, config: bounded, signal: client.signal }
+  );
+  await nextTurn();
+  t.mock.timers.tick(12_000);
+  client.abort();
+  await nextTurn();
+  t.mock.timers.tick(75_000);
+  const { response, dispatched } = await pending;
+  assert.equal(response.status, 499);
+  assert.deepEqual(
+    dispatched.map((d) => d.model),
+    [a]
+  );
+});
+
 test("partial output: a stalled SSE stream resumes once without repeating delivered text", async (t) => {
   process.env[FLAG] = "true";
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
@@ -1016,6 +1055,71 @@ test("partial output: a stalled SSE stream resumes once without repeating delive
   assert.equal(client.doneCount, 1);
   assert.equal(dispatched[1].body[UPSTREAM_ONLY], true);
   assert.doesNotMatch(logs.join("\n"), /A resposta começa|Primeiro verifico/);
+});
+
+test("partial output: SSE progress restarts the idle budget, a ping does not", async (t) => {
+  process.env[FLAG] = "true";
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  let upstream!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      upstream = controller;
+      upstream.enqueue(encoder.encode(content("A resposta")));
+    },
+  });
+  const { response, dispatched } = await run(
+    ({ model }) => (model === a ? sse(stream) : sse(source(replacementFrames).stream)),
+    { config: bounded }
+  );
+  const pending = readClient(response);
+  await nextTurn();
+  t.mock.timers.tick(60_000);
+  upstream.enqueue(encoder.encode(content(" começa aqui 🌱")));
+  await nextTurn();
+  t.mock.timers.tick(60_000);
+  upstream.enqueue(encoder.encode(": ping\n\n"));
+  await nextTurn();
+  assert.equal(dispatched.length, 1);
+  t.mock.timers.tick(15_000);
+  await nextTurn();
+  assert.equal(dispatched.length, 2);
+  assert.equal((await pending).text, "A resposta começa aqui 🌱 e continua.");
+});
+
+test("partial output: cancelling a stalled SSE stream never starts the backup", async (t) => {
+  process.env[FLAG] = "true";
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const client = new AbortController();
+  const primary = source(PREFIX, "stall");
+  const { response, dispatched } = await run(() => sse(primary.stream), {
+    config: bounded,
+    signal: client.signal,
+  });
+  const pending = readClient(response);
+  await nextTurn();
+  t.mock.timers.tick(12_000);
+  client.abort();
+  t.mock.timers.tick(75_000);
+  assert.equal((await pending).text, "A resposta começa aqui 🌱");
+  assert.equal(dispatched.length, 1);
+  assert.equal(primary.state.cancels, 1);
+});
+
+test("partial output: a failed SSE replacement surfaces the timeout after the prefix", async (t) => {
+  process.env[FLAG] = "true";
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { response } = await run(
+    ({ model }) =>
+      model === a
+        ? sse(source([content("Sala 2")], "stall").stream)
+        : new Response(null, { status: 503 }),
+    { config: bounded }
+  );
+  const reader = response.body!.getReader();
+  assert.equal(decoder.decode((await reader.read()).value), content("Sala 2"));
+  const failure = assert.rejects(reader.read(), /combo-per-model-timeout/);
+  t.mock.timers.tick(75_000);
+  await failure;
 });
 
 function sentCheckpoint(dispatch: Dispatch) {
@@ -1465,9 +1569,15 @@ test("the combo schema accepts and preserves the opt-in", async () => {
   };
   const parsed = createComboSchema.parse({
     ...payload,
-    config: { resumeStreamFromCheckpoint: true, reasoningCheckpointProviders: ["provider-b"] },
+    config: {
+      ...bounded,
+      resumeStreamFromCheckpoint: true,
+      reasoningCheckpointProviders: ["provider-b"],
+    },
   });
   assert.equal(parsed.config?.resumeStreamFromCheckpoint, true);
+  assert.equal(parsed.config?.boundNonStreamGeneration, true);
+  assert.equal(parsed.config?.streamCheckpointIdleMs, 75_000);
   assert.deepEqual(parsed.config?.reasoningCheckpointProviders, ["provider-b"]);
   assert.equal(
     createComboSchema.safeParse({ ...payload, config: { resumeStreamFromCheckpoint: "yes" } })

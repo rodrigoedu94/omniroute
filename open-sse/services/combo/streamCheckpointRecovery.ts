@@ -27,6 +27,7 @@
 import { sanitizeErrorMessage } from "../../utils/error.ts";
 import { inheritEmptyTurnPolicy } from "../../utils/emptyTurnPolicy.ts";
 import { inheritNoReplayResponse } from "../../utils/noReplayResponse.ts";
+import { createStallWatchdog, type StallWatchdog } from "../../utils/streamStallWatchdog.ts";
 import { COMBO_PER_MODEL_TIMEOUT_REASON } from "./comboAbortReasons.ts";
 import { isEventStreamResponse } from "./firstOutputStream.ts";
 import { classifyPreContentReadFailure } from "./preContentTransportFailure.ts";
@@ -34,6 +35,7 @@ import {
   ChatCheckpointCollector,
   anchorOf,
   checkpointHasAnswerText,
+  plainReasoningOf,
   type ReasoningCheckpoint,
 } from "./reasoningCheckpoint.ts";
 import {
@@ -76,6 +78,7 @@ export type StreamResumeOutcome =
 export type ComboStreamCheckpointOptions = Readonly<{
   /** The client's own signal: its abort cancels the wrapped stream and the replacement. */
   signal: AbortSignal;
+  idleTimeoutMs?: number;
   /** Time, from the cut, the whole replacement (opening and reading) may take. */
   resumeTimeoutMs: number;
   /** Most bytes of text and reasoning kept as the checkpoint. */
@@ -109,6 +112,9 @@ export function stitchSuffix(delivered: string, replacement: string): string | n
     const anchor = anchorOf(delivered);
     if (!replacement.startsWith(anchor)) return null;
     const rest = replacement.slice(anchor.length);
+    const continuation = rest.trimStart();
+    if (continuation.startsWith(anchor) || continuation.startsWith(delivered.trimEnd()))
+      return null;
     const gap = delivered.slice(delivered.trimEnd().length);
     suffix = rest.slice(commonPrefixLength(rest, gap));
   }
@@ -271,12 +277,19 @@ class CheckpointStream {
   private resuming = false;
   private doneAfterCut = false;
   private readonly attempt = new AbortController();
+  private readonly idle: StallWatchdog;
+  private idleError?: Error;
 
   constructor(
     source: ReadableStream<Uint8Array>,
     private readonly options: ComboStreamCheckpointOptions
   ) {
     this.reader = source.getReader();
+    this.idle = createStallWatchdog(options.idleTimeoutMs ?? 0, () => {
+      this.idleError = new Error(COMBO_PER_MODEL_TIMEOUT_REASON);
+      // Cancelling settles the pending read as EOF. Keep the failure if resumption fails.
+      void this.reader.cancel(this.idleError).catch(() => undefined);
+    });
     this.collector = new ChatCheckpointCollector(options.maxCheckpointBytes);
     if (options.signal.aborted) this.abort(options.signal.reason);
     else options.signal.addEventListener("abort", this.onClientAbort, { once: true });
@@ -304,16 +317,19 @@ class CheckpointStream {
   }
 
   private detach(): void {
+    this.idle.clear();
     this.options.signal.removeEventListener("abort", this.onClientAbort);
   }
 
   async pull(controller: Controller): Promise<void> {
     this.controller = controller;
     this.enqueued = false;
+    this.idle.resume();
     if (this.cancelled) this.finish(controller);
     while (!this.finished && !this.cancelled && !this.enqueued) {
       await this.step(controller);
     }
+    if ((controller.desiredSize ?? 0) <= 0) this.idle.pause();
   }
 
   private async step(controller: Controller): Promise<void> {
@@ -327,7 +343,7 @@ class CheckpointStream {
       await this.onSourceEnd(controller, error);
       return;
     }
-    if (chunk === null) await this.onSourceEnd(controller, undefined);
+    if (chunk === null) await this.onSourceEnd(controller, this.idleError);
     else this.onChunk(controller, chunk);
     if (this.doneAfterCut && this.phase === "held") await this.endAtDone(controller);
   }
@@ -382,6 +398,7 @@ class CheckpointStream {
     if (!this.isPassthrough() && this.splitter.pendingBytes > MAX_EVENT_BYTES) {
       this.passthrough(controller);
     }
+    if (this.phase !== "streaming") this.idle.clear();
     // Whatever follows an unrecognized frame bypasses the splitter, so its tail goes first.
     if (this.isPassthrough()) this.emit(controller, this.splitter.drain());
   }
@@ -406,6 +423,7 @@ class CheckpointStream {
         this.identity ??= frame.identity;
         this.collector.addDelta(frame.delta);
         this.collector.addText(frame.content);
+        if (frame.content || plainReasoningOf(frame.delta)) this.idle.arm();
         this.emit(controller, event);
         if (frame.finishReason !== null) this.phase = "passthrough";
         return;
@@ -445,6 +463,7 @@ class CheckpointStream {
     if (error === undefined) {
       for (const event of this.splitter.endOfStream()) this.onEvent(controller, event);
     }
+    this.idle.clear();
     await this.settleAtEnd(controller, error);
   }
 
@@ -466,7 +485,7 @@ class CheckpointStream {
       return;
     }
     if (rest.byteLength > 0) this.hold(rest);
-    if (error !== undefined && !this.isTransportCut(error)) {
+    if (error !== undefined && error !== this.idleError && !this.isTransportCut(error)) {
       this.flushHeld(controller);
       this.finish(controller, error);
       return;

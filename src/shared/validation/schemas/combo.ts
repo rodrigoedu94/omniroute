@@ -193,6 +193,7 @@ export const comboRuntimeConfigSchema = z
     fallbackDelayMs: z.coerce.number().int().min(0).max(60000).optional(),
     timeoutMs: z.coerce.number().int().min(1000).optional(),
     targetTimeoutMs: z.coerce.number().int().min(0).max(MAX_TIMER_TIMEOUT_MS).optional(),
+    boundNonStreamGeneration: z.boolean().optional(),
     // Whole-combo wall-clock budget. 0 (default) means unlimited iteration;
     // the 10-minute COMBO_LOOP_SAFETY_TIMEOUT_MS hang-stop still applies.
     // A positive value replaces that safety net for this combo.
@@ -232,6 +233,7 @@ export const comboRuntimeConfigSchema = z
     // COMBO_STREAM_CHECKPOINT_ENABLED: resume a stream cut after output at the next target,
     // among the providers listed in `reasoningCheckpointProviders`.
     resumeStreamFromCheckpoint: z.boolean().optional(),
+    streamCheckpointIdleMs: z.number().int().min(0).max(MAX_TIMER_TIMEOUT_MS).optional(),
     // Keep (not drop) targets whose known output ceiling is below max_tokens.
     outputLimitAdvisory: z.boolean().optional(),
     // #23630: on a reasoning request, try targets with a larger known output ceiling before
