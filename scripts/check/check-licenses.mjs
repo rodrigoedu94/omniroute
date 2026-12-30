@@ -36,7 +36,7 @@ const PRINT_JSON = process.argv.includes("--json");
 /**
  * Loads and returns the license allowlist from .license-allowlist.json.
  *
- * @returns {{ allowed: string[], allowedExpressions: string[], exceptions: Record<string, {license:string, justification:string, risk:string}> }}
+ * @returns {{ allowed: string[], allowedExpressions: string[], exceptions: Record<string, {version?:string, license:string, justification:string, risk:string}> }}
  */
 export function loadAllowlist() {
   if (!fs.existsSync(ALLOWLIST_PATH)) {
@@ -60,13 +60,24 @@ export function loadAllowlist() {
 /**
  * Classifies a package+license against the allowlist.
  *
- * @param {string} packageName - Package name without version, e.g. "lightningcss"
+ * @param {string} packageName - Package key from license-checker, e.g. "lightningcss@1.32.0"
  * @param {string} license     - License string from license-checker, e.g. "MPL-2.0"
- * @param {{ allowed: string[], allowedExpressions: string[], exceptions: Record<string,any> }} allowlist
+ * @param {ReturnType<typeof loadAllowlist>} allowlist
  * @returns {{ status: "allowed" | "exception" | "denied", reason: string }}
  */
 export function classifyLicense(packageName, license, allowlist) {
   const { allowed, allowedExpressions, exceptions } = allowlist;
+  const baseName = stripVersion(packageName);
+  const exc = exceptions[baseName];
+  if (
+    exc?.version !== undefined &&
+    (packageName !== `${baseName}@${exc.version}` || license !== exc.license)
+  ) {
+    return {
+      status: "denied",
+      reason: `exception requires ${baseName}@${exc.version} with license '${exc.license}'`,
+    };
+  }
 
   // 1. Direct SPDX match
   if (allowed.includes(license)) {
@@ -78,10 +89,8 @@ export function classifyLicense(packageName, license, allowlist) {
     return { status: "allowed", reason: `allowed expression: ${license}` };
   }
 
-  // 3. Per-package exception (strip version suffix for lookup)
-  const baseName = stripVersion(packageName);
-  if (exceptions[baseName]) {
-    const exc = exceptions[baseName];
+  // 3. Per-package exception
+  if (exc) {
     return {
       status: "exception",
       reason: `exception: ${exc.justification} [risk=${exc.risk}]`,
@@ -160,7 +169,7 @@ function main() {
     return;
   }
 
-  /** @type {{ allowed: string[], allowedExpressions: string[], exceptions: Record<string,any> }} */
+  /** @type {ReturnType<typeof loadAllowlist>} */
   let allowlist;
   try {
     allowlist = loadAllowlist();
