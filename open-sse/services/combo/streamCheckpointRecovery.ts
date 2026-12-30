@@ -100,6 +100,8 @@ function commonPrefixLength(a: string, b: string): number {
 }
 
 function repeatsAtSeam(rest: string, prefix: string): boolean {
+  // A single character, digits or Markdown markers can repeat within the same token.
+  if (/^.$/su.test(prefix) || !/\p{L}/u.test(prefix)) return false;
   const start = rest.indexOf(prefix);
   if (start < 0 || rest.slice(0, start).trim()) return false;
   const after = rest.slice(start + prefix.length);

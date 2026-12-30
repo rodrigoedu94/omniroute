@@ -253,6 +253,11 @@ test("stitchSuffix removes the exact anchor echo once and never normalizes", () 
   assert.equal(stitchSuffix("", "Uma resposta inteira."), "Uma resposta inteira.");
   assert.equal(stitchSuffix("  ", "   "), null);
   assert.equal(stitchSuffix("A", "A Ana chegou."), " Ana chegou.");
+  assert.equal(stitchSuffix("#", "## Título"), "# Título");
+  assert.equal(stitchSuffix("1", "11:30."), "1:30.");
+  assert.equal(stitchSuffix("*", "**Aviso**"), "*Aviso**");
+  assert.equal(stitchSuffix("**", "****"), "**");
+  assert.equal(stitchSuffix("11", "1111."), "11.");
   const anchor = " " + "x".repeat(63);
   assert.equal(stitchSuffix("prefix" + anchor, anchor + anchor + " fim."), null);
 });
