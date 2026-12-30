@@ -254,6 +254,15 @@ test("stitchSuffix removes the exact anchor echo once and never normalizes", () 
   assert.equal(stitchSuffix("  ", "   "), null);
 });
 
+test("a short anchor can start the next word", () => {
+  assert.equal(stitchSuffix("A", "A Ana chegou."), " Ana chegou.");
+});
+
+test("a repeated anchor keeps its leading space when checking for an echo", () => {
+  const anchor = " " + "x".repeat(63);
+  assert.equal(stitchSuffix("prefix" + anchor, anchor + anchor + " fim."), null);
+});
+
 test("makeCheckpointRequest after-cut quotes the text, the anchor and the draft as JSON data", async () => {
   const { makeCheckpointRequest, anchorOf } =
     await import("../../open-sse/services/combo/reasoningCheckpoint.ts");
@@ -966,9 +975,13 @@ for (const stalledBackup of [false, true]) {
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
     const attempts: string[] = [];
     const aborted: string[] = [];
+    const started = Promise.withResolvers<void>();
+    const backup = Promise.withResolvers<void>();
     const pending = run(
       async ({ model, signal, onFirstOutput }) => {
         attempts.push(model);
+        if (model === a) started.resolve();
+        else backup.resolve();
         if (model === b && !stalledBackup) {
           await new Promise((resolve) => setTimeout(resolve, 5000));
           return Response.json({ choices: [{ message: { content: "Sala 2 às 10h." } }] });
@@ -987,12 +1000,13 @@ for (const stalledBackup of [false, true]) {
       },
       { body: { stream: false }, config: bounded }
     );
-    await nextTurn();
+    await started.promise;
     t.mock.timers.tick(74_999);
     await nextTurn();
     assert.deepEqual(attempts, [a]);
     t.mock.timers.tick(1);
-    await nextTurn();
+    assert.deepEqual(aborted, [a]);
+    await backup.promise;
     assert.deepEqual(attempts, [a, b]);
     t.mock.timers.tick(stalledBackup ? 75_000 : 5000);
     const { response } = await pending;
@@ -1006,9 +1020,11 @@ for (const stalledBackup of [false, true]) {
 test("partial output: cancelling a non-stream request stops the primary without fallback", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const client = new AbortController();
+  const started = Promise.withResolvers<void>();
   const pending = run(
     ({ signal, onFirstOutput }) => {
       onFirstOutput!();
+      started.resolve();
       return new Promise<Response>((resolve) => {
         signal!.addEventListener("abort", () => resolve(new Response(null, { status: 499 })), {
           once: true,
@@ -1017,7 +1033,7 @@ test("partial output: cancelling a non-stream request stops the primary without 
     },
     { body: { stream: false }, config: bounded, signal: client.signal }
   );
-  await nextTurn();
+  await started.promise;
   t.mock.timers.tick(12_000);
   client.abort();
   await nextTurn();

@@ -99,6 +99,13 @@ function commonPrefixLength(a: string, b: string): number {
   return i;
 }
 
+function repeatsAtSeam(rest: string, prefix: string): boolean {
+  const start = rest.indexOf(prefix);
+  if (start < 0 || rest.slice(0, start).trim()) return false;
+  const after = rest.slice(start + prefix.length);
+  return !/[\p{L}\p{M}\p{N}]$/u.test(prefix) || !/^[\p{L}\p{M}\p{N}]/u.test(after);
+}
+
 /**
  * The words of `replacement` that continue `delivered`, or null when the seam cannot be
  * verified. With delivered answer text the replacement must begin with the exact anchor (the
@@ -112,10 +119,9 @@ export function stitchSuffix(delivered: string, replacement: string): string | n
     const anchor = anchorOf(delivered);
     if (!replacement.startsWith(anchor)) return null;
     const rest = replacement.slice(anchor.length);
-    const continuation = rest.trimStart();
-    if (continuation.startsWith(anchor) || continuation.startsWith(delivered.trimEnd()))
-      return null;
-    const gap = delivered.slice(delivered.trimEnd().length);
+    const prefix = delivered.trimEnd();
+    if (repeatsAtSeam(rest, anchor) || repeatsAtSeam(rest, prefix)) return null;
+    const gap = delivered.slice(prefix.length);
     suffix = rest.slice(commonPrefixLength(rest, gap));
   }
   return suffix.trim().length > 0 ? suffix : null;
