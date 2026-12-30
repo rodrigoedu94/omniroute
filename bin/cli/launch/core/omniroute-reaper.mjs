@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bin/cli/launch/core/reaper.mjs: the gateway owner process.
+// bin/cli/launch/core/omniroute-reaper.mjs: the gateway owner process.
 //
 // Spawned detached by core/gateway/local-reaper.mjs with its spec in OMNIROUTE_LAUNCH_REAPER_SPEC
 // (JSON, no secrets). It:
@@ -30,6 +30,7 @@ import {
   writeGatewayRecord,
 } from "./gateway/state.mjs";
 
+export const REAPER_TITLE = "omniroute-launch-reaper";
 export const REAPER_SPEC_ENV = "OMNIROUTE_LAUNCH_REAPER_SPEC";
 export const DEFAULT_GRACE_MS = 10_000;
 export const DEFAULT_SCAN_MS = 2_000;
@@ -350,6 +351,10 @@ function startChild(ctx) {
   const [cmd, ...args] = spec.command;
   const logFd = openGatewayLog(ctx.stateDir);
   const argv = args.map((a) => a.replaceAll("{port}", String(ctx.port)));
+  // An inherited Node title hides the supervisor's script from other launchers after keep.
+  if (cmd === process.execPath && process.env.NODE_OPTIONS?.includes("--title")) {
+    argv.unshift("--title=omniroute-serve");
+  }
   const child = spawn(cmd, argv, {
     detached: true,
     stdio: ["ignore", logFd, logFd],
@@ -480,7 +485,7 @@ const isMain = (() => {
 
 if (isMain) {
   try {
-    process.title = "omniroute-launch-reaper";
+    process.title = REAPER_TITLE;
   } catch {}
   let spec;
   try {

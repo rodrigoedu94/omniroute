@@ -1,0 +1,1 @@
+- **fix(cli):** `omniroute launch` no longer times out waiting for its own gateway when the checkout path does not contain "omniroute".

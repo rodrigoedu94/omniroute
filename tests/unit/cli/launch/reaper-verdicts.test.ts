@@ -1,8 +1,8 @@
-// Tests for the pure stop/detach decisions of the gateway reaper (core/reaper.mjs).
+// Tests for the pure stop/detach decisions of the gateway reaper (core/omniroute-reaper.mjs).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { idleVerdict, recordVerdict } from "../../../../bin/cli/launch/core/reaper.mjs";
+import { idleVerdict, recordVerdict } from "../../../../bin/cli/launch/core/omniroute-reaper.mjs";
 
 const GEN = "gen-1";
 

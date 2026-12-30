@@ -1,4 +1,4 @@
-// Wrapper around fake-gateway.mjs that records its env first.
+// Wrapper around omniroute-fake-gateway.mjs that records its env first.
 //   node env-probe-gateway.mjs --port <n> --out <path>
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -12,4 +12,4 @@ if (i >= 0) {
     JSON.stringify({ OMNIROUTE_SERVER_HOST: process.env.OMNIROUTE_SERVER_HOST ?? null })
   );
 }
-await import(join(dirname(fileURLToPath(import.meta.url)), "fake-gateway.mjs"));
+await import(join(dirname(fileURLToPath(import.meta.url)), "omniroute-fake-gateway.mjs"));

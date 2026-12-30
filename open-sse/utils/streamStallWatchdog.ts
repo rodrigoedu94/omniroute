@@ -11,8 +11,9 @@
  *   `stallTimeoutMs + period` of the last chunk instead of exactly at `stallTimeoutMs`.
  *
  * While the client is not reading, nothing is asked of the upstream, so its silence means
- * nothing: `pause()` stops the count and `resume()` starts a full budget. undici does the same
- * with its body timeout while a response is paused.
+ * nothing: `pause()` stops the count and `resume()` starts a full budget by default. A
+ * progress watchdog can instead continue with the time left, so queued pings cannot
+ * renew the budget.
  */
 
 export type StallWatchdog = {
@@ -21,7 +22,7 @@ export type StallWatchdog = {
   clear: () => void;
   /** Stop counting. An `arm()` while paused takes effect on `resume()`. */
   pause: () => void;
-  /** Count again, from zero, if the watchdog is armed. No-op unless paused. */
+  /** Count again if the watchdog is armed. No-op unless paused. */
   resume: () => void;
 };
 
@@ -37,12 +38,14 @@ export function stallWatchdogPeriodMs(stallTimeoutMs: number): number {
 export function createStallWatchdog(
   stallTimeoutMs: number,
   onStall: () => void,
-  mode: "timer" | "interval" = readStallWatchdogMode()
+  mode: "timer" | "interval" = readStallWatchdogMode(),
+  resumePolicy: "reset" | "continue" = "reset"
 ): StallWatchdog {
   const enabled = Number.isFinite(stallTimeoutMs) && stallTimeoutMs > 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let interval: ReturnType<typeof setInterval> | null = null;
   let lastChunkAt = 0;
+  let elapsed = 0;
   let armed = false;
   let paused = false;
 
@@ -65,11 +68,12 @@ export function createStallWatchdog(
 
   const startTimer = () => {
     clearTimer();
-    timer = setTimeout(fire, stallTimeoutMs);
+    if (resumePolicy === "continue") lastChunkAt = Date.now() - elapsed;
+    timer = setTimeout(fire, Math.max(1, stallTimeoutMs - elapsed));
   };
 
   const stampInterval = () => {
-    lastChunkAt = Date.now();
+    lastChunkAt = Date.now() - elapsed;
     if (interval) return;
     interval = setInterval(() => {
       if (!paused && Date.now() - lastChunkAt >= stallTimeoutMs) fire();
@@ -82,19 +86,25 @@ export function createStallWatchdog(
   return {
     arm: () => {
       if (!enabled) return;
+      elapsed = 0;
       armed = true;
       if (!paused) start();
     },
     clear,
     // The interval keeps ticking while paused, so a slow client costs no timer per pause.
     pause: () => {
+      if (paused) return;
+      if (armed && resumePolicy === "continue") elapsed = Math.max(0, Date.now() - lastChunkAt);
       paused = true;
       clearTimer();
     },
     resume: () => {
       if (!paused) return;
       paused = false;
-      if (armed) start();
+      if (!armed) return;
+      // All interval ticks may have landed during backpressure.
+      if (elapsed >= stallTimeoutMs) fire();
+      else start();
     },
   };
 }

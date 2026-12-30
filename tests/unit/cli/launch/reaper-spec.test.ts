@@ -1,4 +1,4 @@
-// Tests for parseReaperSpec field validation and defaults (core/reaper.mjs).
+// Tests for parseReaperSpec field validation and defaults (core/omniroute-reaper.mjs).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -6,7 +6,7 @@ import {
   DEFAULT_GRACE_MS,
   DEFAULT_SCAN_MS,
   parseReaperSpec,
-} from "../../../../bin/cli/launch/core/reaper.mjs";
+} from "../../../../bin/cli/launch/core/omniroute-reaper.mjs";
 import { LEASE_STALE_MS } from "../../../../bin/cli/launch/core/lease.mjs";
 
 const BASE = { stateDir: "/state", generation: "g", port: 4242 };

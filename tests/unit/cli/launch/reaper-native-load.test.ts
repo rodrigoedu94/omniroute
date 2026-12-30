@@ -1,4 +1,4 @@
-// core/reaper.mjs is spawned under bare `node` (no tsx) by core/gateway/local-reaper.mjs. In an
+// core/omniroute-reaper.mjs is spawned under bare `node` (no tsx) by core/gateway/local-reaper.mjs. In an
 // npm install the CLI lives under node_modules, where Node refuses to type-strip .ts files
 // (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING), so the reaper's import graph must stay .ts-free.
 // This runs the reaper entry from an installed-layout copy and expects its own "bad spec" exit.
@@ -9,8 +9,21 @@ import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { classifyPidIdentity } from "../../../../bin/cli/utils/pid.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
+const REAPER_ENTRY = "bin/cli/launch/core/omniroute-reaper.mjs";
+
+test("the reaper is identifiable before it sets its title in a neutral checkout", () => {
+  const classify = (script: string) =>
+    classifyPidIdentity(123, {
+      platform: "linux",
+      readFileSync: () => ["/usr/bin/node", "/work/checkout/" + script, ""].join("\0"),
+    });
+
+  assert.equal(classify(REAPER_ENTRY), "ours");
+  assert.equal(classify("other/reaper.mjs"), "foreign");
+});
 
 test("the reaper starts under bare node from an installed (node_modules) layout", (t) => {
   const work = mkdtempSync(join(tmpdir(), "launch-reaper-native-"));
@@ -26,7 +39,7 @@ test("the reaper starts under bare node from an installed (node_modules) layout"
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && key !== "OMNIROUTE_LAUNCH_REAPER_SPEC") env[key] = value;
   }
-  const res = spawnSync(process.execPath, [join(pkg, "bin/cli/launch/core/reaper.mjs")], {
+  const res = spawnSync(process.execPath, [join(pkg, REAPER_ENTRY)], {
     cwd: work,
     env,
     encoding: "utf8",

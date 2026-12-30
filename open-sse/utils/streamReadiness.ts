@@ -391,21 +391,29 @@ function hasGeminiReasoningProgress(payload: Record<string, unknown>): boolean {
   });
 }
 
+function hasChatReasoningDetailProgress(details: unknown, includeSummary = false): boolean {
+  if (!Array.isArray(details)) return false;
+  return details.some((detail) => {
+    if (!isRecord(detail)) return false;
+    if (detail.type === "reasoning.summary")
+      return includeSummary && hasUsefulValue(detail.summary);
+    if (detail.type === "reasoning.encrypted") return hasNonEmptyString(detail.data);
+    return detail.type === "reasoning.text" && hasNonEmptyString(detail.signature);
+  });
+}
+
+/** Signed and encrypted reasoning signals progress even without readable output. */
+export function hasChatDeltaProgress(delta: Record<string, unknown>): boolean {
+  return hasUsefulValue(delta) || hasChatReasoningDetailProgress(delta.reasoning_details, true);
+}
+
 function hasChatReasoningProgress(payload: Record<string, unknown>): boolean {
   if (!Array.isArray(payload.choices)) return false;
   return payload.choices.some((choice) => {
     if (!isRecord(choice) || !isRecord(choice.delta)) return false;
-    const delta = choice.delta;
-    if (typeof delta.reasoning_content === "string" || typeof delta.reasoning === "string")
-      return true;
-    return (
-      Array.isArray(delta.reasoning_details) &&
-      delta.reasoning_details.some((detail) => {
-        if (!isRecord(detail)) return false;
-        if (detail.type === "reasoning.encrypted") return hasNonEmptyString(detail.data);
-        return detail.type === "reasoning.text" && hasNonEmptyString(detail.signature);
-      })
-    );
+    const { reasoning_content, reasoning, reasoning_details } = choice.delta;
+    if (typeof reasoning_content === "string" || typeof reasoning === "string") return true;
+    return hasChatReasoningDetailProgress(reasoning_details);
   });
 }
 
