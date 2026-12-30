@@ -414,6 +414,13 @@ class CheckpointStream {
     return this.phase === "passthrough";
   }
 
+  private collectDelta(frame: Extract<ChatFrame, { kind: "delta" }>): void {
+    this.identity ??= frame.identity;
+    this.collector.addDelta(frame.delta);
+    this.collector.addText(frame.content);
+    if (frame.content || plainReasoningOf(frame.delta)) this.idle.arm();
+  }
+
   private onEvent(controller: Controller, event: Uint8Array): void {
     if (this.phase === "passthrough") {
       this.emit(controller, event);
@@ -426,10 +433,7 @@ class CheckpointStream {
     }
     switch (frame.kind) {
       case "delta":
-        this.identity ??= frame.identity;
-        this.collector.addDelta(frame.delta);
-        this.collector.addText(frame.content);
-        if (frame.content || plainReasoningOf(frame.delta)) this.idle.arm();
+        this.collectDelta(frame);
         this.emit(controller, event);
         if (frame.finishReason !== null) this.phase = "passthrough";
         return;
@@ -491,7 +495,7 @@ class CheckpointStream {
       return;
     }
     if (rest.byteLength > 0) this.hold(rest);
-    if (error !== undefined && error !== this.idleError && !this.isTransportCut(error)) {
+    if (error !== undefined && !this.isResumableCut(error)) {
       this.flushHeld(controller);
       this.finish(controller, error);
       return;
@@ -507,8 +511,8 @@ class CheckpointStream {
     this.finish(controller, error);
   }
 
-  private isTransportCut(error: unknown): boolean {
-    return classifyPreContentReadFailure(error)?.kind === "transport";
+  private isResumableCut(error: unknown): boolean {
+    return error === this.idleError || classifyPreContentReadFailure(error)?.kind === "transport";
   }
 
   // ── the resumption ──

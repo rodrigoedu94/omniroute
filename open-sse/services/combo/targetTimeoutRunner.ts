@@ -73,7 +73,8 @@ function createTargetBudget(opts: {
   arm();
   const hook: ComboFirstOutputHook = {
     onFirstOutput: () => {
-      if (opts.boundNonStreamGeneration || expired || settled || firstOutputAt) return;
+      if (opts.boundNonStreamGeneration) return;
+      if (expired || settled || firstOutputAt) return;
       firstOutputAt = Date.now();
       clearTimeout(timeoutId);
       opts.log.info(
@@ -463,10 +464,7 @@ export function buildTargetTimeoutRunner(deps: {
 
     const startedAt = Date.now();
     const timeoutController = new AbortController();
-    let resolveTimeout: (response: Response) => void = () => {};
-    const timeoutPromise = new Promise<Response>((resolve) => {
-      resolveTimeout = resolve;
-    });
+    const { promise: timeoutPromise, resolve: resolveTimeout } = Promise.withResolvers<Response>();
     const budget = createTargetBudget({
       timeoutMs: effectiveTimeoutMs,
       boundNonStreamGeneration: deps.boundNonStreamGeneration,
