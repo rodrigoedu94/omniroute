@@ -323,6 +323,7 @@ export function wrapComboAttemptForResume(
   };
   const wrapped = wrapComboStreamWithCheckpoint(response, {
     signal: deps.signal ?? new AbortController().signal,
+    idleTimeoutMs: Number(deps.config.streamCheckpointIdleMs),
     resumeTimeoutMs: STREAM_RESUME_TIMEOUT_MS,
     maxCheckpointBytes: STREAM_CHECKPOINT_MAX_BYTES,
     maxReplacementBytes: STREAM_REPLACEMENT_MAX_BYTES,

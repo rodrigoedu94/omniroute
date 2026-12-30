@@ -27,6 +27,12 @@
 import { sanitizeErrorMessage } from "../../utils/error.ts";
 import { inheritEmptyTurnPolicy } from "../../utils/emptyTurnPolicy.ts";
 import { inheritNoReplayResponse } from "../../utils/noReplayResponse.ts";
+import { hasChatDeltaProgress } from "../../utils/streamReadiness.ts";
+import {
+  createStallWatchdog,
+  readStallWatchdogMode,
+  type StallWatchdog,
+} from "../../utils/streamStallWatchdog.ts";
 import { COMBO_PER_MODEL_TIMEOUT_REASON } from "./comboAbortReasons.ts";
 import { isEventStreamResponse } from "./firstOutputStream.ts";
 import { classifyPreContentReadFailure } from "./preContentTransportFailure.ts";
@@ -76,6 +82,7 @@ export type StreamResumeOutcome =
 export type ComboStreamCheckpointOptions = Readonly<{
   /** The client's own signal: its abort cancels the wrapped stream and the replacement. */
   signal: AbortSignal;
+  idleTimeoutMs?: number;
   /** Time, from the cut, the whole replacement (opening and reading) may take. */
   resumeTimeoutMs: number;
   /** Most bytes of text and reasoning kept as the checkpoint. */
@@ -96,6 +103,16 @@ function commonPrefixLength(a: string, b: string): number {
   return i;
 }
 
+// A single word or marker may legitimately repeat ("Bora Bora", "##"). Only
+// reject a second exact phrase or the full trailing window of a longer answer.
+function repeatsPhrase(rest: string, anchor: string, prefix: string): boolean {
+  if (anchor === prefix && !/\s/u.test(anchor.trim())) return false;
+  return [anchor, prefix].some((text) => {
+    const start = rest.indexOf(text);
+    return start >= 0 && !rest.slice(0, start).trim();
+  });
+}
+
 /**
  * The words of `replacement` that continue `delivered`, or null when the seam cannot be
  * verified. With delivered answer text the replacement must begin with the exact anchor (the
@@ -103,13 +120,19 @@ function commonPrefixLength(a: string, b: string): number {
  * space the client already has after the anchor is not repeated. With no delivered text the
  * replacement is a whole answer.
  */
-export function stitchSuffix(delivered: string, replacement: string): string | null {
+export function stitchSuffix(
+  delivered: string,
+  replacement: string,
+  afterStall = false
+): string | null {
   let suffix = replacement;
   if (delivered.trim().length > 0) {
     const anchor = anchorOf(delivered);
     if (!replacement.startsWith(anchor)) return null;
     const rest = replacement.slice(anchor.length);
-    const gap = delivered.slice(delivered.trimEnd().length);
+    const prefix = delivered.trimEnd();
+    if (afterStall && repeatsPhrase(rest, anchor, prefix)) return null;
+    const gap = delivered.slice(prefix.length);
     suffix = rest.slice(commonPrefixLength(rest, gap));
   }
   return suffix.trim().length > 0 ? suffix : null;
@@ -271,12 +294,24 @@ class CheckpointStream {
   private resuming = false;
   private doneAfterCut = false;
   private readonly attempt = new AbortController();
+  private readonly idle: StallWatchdog;
+  private idleError?: Error;
 
   constructor(
     source: ReadableStream<Uint8Array>,
     private readonly options: ComboStreamCheckpointOptions
   ) {
     this.reader = source.getReader();
+    this.idle = createStallWatchdog(
+      options.idleTimeoutMs ?? 0,
+      () => {
+        this.idleError = new Error(COMBO_PER_MODEL_TIMEOUT_REASON);
+        // Cancelling settles the pending read as EOF. Keep the failure if resumption fails.
+        void this.reader.cancel(this.idleError).catch(() => undefined);
+      },
+      readStallWatchdogMode(),
+      "continue"
+    );
     this.collector = new ChatCheckpointCollector(options.maxCheckpointBytes);
     if (options.signal.aborted) this.abort(options.signal.reason);
     else options.signal.addEventListener("abort", this.onClientAbort, { once: true });
@@ -304,16 +339,19 @@ class CheckpointStream {
   }
 
   private detach(): void {
+    this.idle.clear();
     this.options.signal.removeEventListener("abort", this.onClientAbort);
   }
 
   async pull(controller: Controller): Promise<void> {
     this.controller = controller;
     this.enqueued = false;
+    this.idle.resume();
     if (this.cancelled) this.finish(controller);
     while (!this.finished && !this.cancelled && !this.enqueued) {
       await this.step(controller);
     }
+    if ((controller.desiredSize ?? 0) <= 0) this.idle.pause();
   }
 
   private async step(controller: Controller): Promise<void> {
@@ -327,7 +365,7 @@ class CheckpointStream {
       await this.onSourceEnd(controller, error);
       return;
     }
-    if (chunk === null) await this.onSourceEnd(controller, undefined);
+    if (chunk === null) await this.onSourceEnd(controller, this.idleError);
     else this.onChunk(controller, chunk);
     if (this.doneAfterCut && this.phase === "held") await this.endAtDone(controller);
   }
@@ -382,6 +420,7 @@ class CheckpointStream {
     if (!this.isPassthrough() && this.splitter.pendingBytes > MAX_EVENT_BYTES) {
       this.passthrough(controller);
     }
+    if (this.phase !== "streaming") this.idle.clear();
     // Whatever follows an unrecognized frame bypasses the splitter, so its tail goes first.
     if (this.isPassthrough()) this.emit(controller, this.splitter.drain());
   }
@@ -389,6 +428,13 @@ class CheckpointStream {
   /** A method, not a field read: `onEvent` changes the phase and narrowing cannot see that. */
   private isPassthrough(): boolean {
     return this.phase === "passthrough";
+  }
+
+  private collectDelta(frame: Extract<ChatFrame, { kind: "delta" }>): void {
+    this.identity ??= frame.identity;
+    this.collector.addDelta(frame.delta);
+    this.collector.addText(frame.content);
+    if (this.options.idleTimeoutMs && hasChatDeltaProgress(frame.delta)) this.idle.arm();
   }
 
   private onEvent(controller: Controller, event: Uint8Array): void {
@@ -403,9 +449,7 @@ class CheckpointStream {
     }
     switch (frame.kind) {
       case "delta":
-        this.identity ??= frame.identity;
-        this.collector.addDelta(frame.delta);
-        this.collector.addText(frame.content);
+        this.collectDelta(frame);
         this.emit(controller, event);
         if (frame.finishReason !== null) this.phase = "passthrough";
         return;
@@ -445,6 +489,7 @@ class CheckpointStream {
     if (error === undefined) {
       for (const event of this.splitter.endOfStream()) this.onEvent(controller, event);
     }
+    this.idle.clear();
     await this.settleAtEnd(controller, error);
   }
 
@@ -466,7 +511,7 @@ class CheckpointStream {
       return;
     }
     if (rest.byteLength > 0) this.hold(rest);
-    if (error !== undefined && !this.isTransportCut(error)) {
+    if (error !== undefined && !this.isResumableCut(error)) {
       this.flushHeld(controller);
       this.finish(controller, error);
       return;
@@ -482,8 +527,8 @@ class CheckpointStream {
     this.finish(controller, error);
   }
 
-  private isTransportCut(error: unknown): boolean {
-    return classifyPreContentReadFailure(error)?.kind === "transport";
+  private isResumableCut(error: unknown): boolean {
+    return error === this.idleError || classifyPreContentReadFailure(error)?.kind === "transport";
   }
 
   // ── the resumption ──
@@ -556,7 +601,11 @@ class CheckpointStream {
     const read = await readReplacement(opened.response, signal, this.options.maxReplacementBytes);
     if (signal.aborted) return { kind: "refused", reason: stopped() };
     if (read.kind === "refused") return { kind: "refused", reason: read.reason };
-    const suffix = stitchSuffix(checkpoint.text, read.replacement.text);
+    const suffix = stitchSuffix(
+      checkpoint.text,
+      read.replacement.text,
+      this.idleError !== undefined
+    );
     if (suffix === null) {
       const anchored = checkpointHasAnswerText(checkpoint);
       return { kind: "refused", reason: anchored ? "anchor-mismatch" : "no-useful-suffix" };

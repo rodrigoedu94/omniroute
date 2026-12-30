@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 // Every setting this file changes, with the value to put back when it ends (`test:unit:fast` runs
 // all files in one process).
@@ -251,6 +252,21 @@ test("stitchSuffix removes the exact anchor echo once and never normalizes", () 
   // Nothing delivered: the replacement is a whole answer.
   assert.equal(stitchSuffix("", "Uma resposta inteira."), "Uma resposta inteira.");
   assert.equal(stitchSuffix("  ", "   "), null);
+  const afterStall = (prefix: string, reply: string) => stitchSuffix(prefix, reply, true);
+  assert.equal(afterStall("A", "A Ana chegou."), " Ana chegou.");
+  assert.equal(afterStall("#", "## Título"), "# Título");
+  assert.equal(afterStall("1", "11:30."), "1:30.");
+  assert.equal(afterStall("*", "**Aviso**"), "*Aviso**");
+  assert.equal(afterStall("**", "****"), "**");
+  assert.equal(afterStall("11", "1111."), "11.");
+  assert.equal(afterStall("La ", "La La Land é um filme."), "La Land é um filme.");
+  assert.equal(afterStall(" La ", " La La Land é um filme."), "La Land é um filme.");
+  assert.equal(afterStall("\nBora", "\nBora Bora"), " Bora");
+  assert.equal(afterStall(" A", " A Ana chegou."), " Ana chegou.");
+  assert.equal(afterStall("Bora", "Bora Bora"), " Bora");
+  assert.equal(afterStall("O céu é az", "O céu é azO céu é azul."), null);
+  const anchor = " " + "x".repeat(63);
+  assert.equal(afterStall("prefix" + anchor, anchor + anchor + " fim."), null);
 });
 
 test("makeCheckpointRequest after-cut quotes the text, the anchor and the draft as JSON data", async () => {
@@ -882,6 +898,7 @@ type Dispatch = {
   model: string;
   body: Record<string, unknown>;
   signal: AbortSignal | null;
+  onFirstOutput?: () => void;
 };
 
 async function run(
@@ -916,7 +933,7 @@ async function run(
     handleSingleModel: async (
       body: Record<string, unknown>,
       model: string,
-      target?: { modelAbortSignal?: AbortSignal | null }
+      target?: import("../../open-sse/services/combo/types.ts").SingleModelTarget
     ) => {
       const dispatch = {
         model,
@@ -924,7 +941,7 @@ async function run(
         signal: target?.modelAbortSignal ?? null,
       };
       dispatched.push(dispatch);
-      return handler({ ...dispatch, body });
+      return handler({ ...dispatch, body, onFirstOutput: target?.comboFirstOutput?.onFirstOutput });
     },
     log: { info: sink, warn: sink, error: sink, debug: sink },
   } as Options);
@@ -938,6 +955,202 @@ const replacementFrames = [
   replacementStop,
   DONE,
 ];
+
+const bounded = {
+  targetTimeoutMs: 75_000,
+  comboTimeoutMs: 165_000,
+  maxGlobalAttempts: 2,
+  boundNonStreamGeneration: true,
+  streamCheckpointIdleMs: 75_000,
+};
+
+for (const outcome of ["success", "both stalled", "cancelled"] as const) {
+  test(`partial output: non-stream request, ${outcome}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const client = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const backup = Promise.withResolvers<void>();
+    const aborted: string[] = [];
+    const pending = run(
+      async ({ model, signal, onFirstOutput }) => {
+        if (model === a) started.resolve();
+        else backup.resolve();
+        if (model === b && outcome === "success") {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          return Response.json({ choices: [{ message: { content: "Sala 2 às 10h." } }] });
+        }
+        onFirstOutput!();
+        return new Promise<Response>((resolve) => {
+          signal!.addEventListener(
+            "abort",
+            () => {
+              aborted.push(model);
+              resolve(new Response(null, { status: 499 }));
+            },
+            { once: true }
+          );
+        });
+      },
+      { body: { stream: false }, config: bounded, signal: client.signal }
+    );
+    await started.promise;
+    if (outcome === "cancelled") {
+      t.mock.timers.tick(12_000);
+      client.abort();
+      const { response, dispatched } = await pending;
+      assert.equal(response.status, 499);
+      assert.deepEqual(
+        dispatched.map((d) => d.model),
+        [a]
+      );
+      assert.deepEqual(aborted, [a]);
+      return;
+    }
+    t.mock.timers.tick(74_999);
+    assert.deepEqual(aborted, []);
+    t.mock.timers.tick(1);
+    assert.deepEqual(aborted, [a]);
+    await backup.promise;
+    t.mock.timers.tick(outcome === "success" ? 5000 : 75_000);
+    const { response, dispatched } = await pending;
+    assert.deepEqual(
+      dispatched.map((d) => d.model),
+      [a, b]
+    );
+    if (outcome === "success") {
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).choices[0].message.content, "Sala 2 às 10h.");
+    } else {
+      assert.equal(response.status, 504);
+      assert.deepEqual(aborted, [a, b]);
+    }
+  });
+}
+
+for (const clientDelay of [74_000, 80_000]) {
+  test(`partial output: stalled SSE resumes once after a ${clientDelay}ms client pause`, async (t) => {
+    process.env[FLAG] = "true";
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const primary = source([PREFIX.join("") + ": ping\n\n"], "stall");
+    const { response, dispatched, logs } = await run(
+      ({ model }) => (model === a ? sse(primary.stream) : sse(source(replacementFrames).stream)),
+      { config: bounded }
+    );
+    // A slow client has not drained the first chunk yet. No upstream read is pending.
+    await nextTurn();
+    t.mock.timers.tick(clientDelay);
+    await nextTurn();
+    assert.equal(primary.state.cancels, 0);
+    const pending = readClient(response);
+    await nextTurn();
+    t.mock.timers.tick(74_999);
+    await nextTurn();
+    assert.equal(dispatched.length, 1);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.deepEqual(
+      dispatched.map((d) => d.model),
+      [a, b]
+    );
+    const client = await pending;
+    assert.equal(primary.state.cancels, 1);
+    assert.equal(client.text, "A resposta começa aqui 🌱 e continua.");
+    assert.equal(client.doneCount, 1);
+    assert.equal(dispatched[1].body[UPSTREAM_ONLY], true);
+    assert.doesNotMatch(logs.join("\n"), /A resposta começa|Primeiro verifico/);
+  });
+}
+
+for (const [progress, detail] of Object.entries({
+  text: null,
+  encrypted: { type: "reasoning.encrypted", data: "opaque" },
+  signature: { type: "reasoning.text", signature: "signed" },
+  reasoning: { type: "reasoning.text", text: "Analisando" },
+  summary: { type: "reasoning.summary", index: 0, summary: "Analisando" },
+})) {
+  test(`partial output: SSE ${progress} progress restarts the idle budget`, async (t) => {
+    process.env[FLAG] = "true";
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        upstream = controller;
+        upstream.enqueue(encoder.encode(content("A resposta")));
+      },
+    });
+    const { response, dispatched } = await run(
+      ({ model }) => (model === a ? sse(stream) : sse(source(replacementFrames).stream)),
+      { config: bounded }
+    );
+    const pending = readClient(response);
+    await nextTurn();
+    t.mock.timers.tick(60_000);
+    if (detail) {
+      upstream.enqueue(encoder.encode(first({ reasoning_details: [detail] })));
+      await nextTurn();
+      t.mock.timers.tick(20_000);
+      await nextTurn();
+      upstream.enqueue(encoder.encode(content(" termina.") + first({}, "stop") + DONE));
+      upstream.close();
+      assert.equal((await pending).text, "A resposta termina.");
+      assert.equal(dispatched.length, 1);
+      return;
+    }
+    upstream.enqueue(encoder.encode(content(" começa aqui 🌱")));
+    await nextTurn();
+    for (const count of [1, 3]) {
+      t.mock.timers.tick(30_000);
+      upstream.enqueue(encoder.encode(": ping\n\n".repeat(count)));
+      await nextTurn();
+    }
+    assert.equal(dispatched.length, 1);
+    t.mock.timers.tick(15_000);
+    await nextTurn();
+    assert.equal(dispatched.length, 2);
+    assert.equal((await pending).text, "A resposta começa aqui 🌱 e continua.");
+  });
+}
+
+test("partial output: cancelling a stalled SSE stream never starts the backup", async (t) => {
+  process.env[FLAG] = "true";
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const client = new AbortController();
+  const primary = source(PREFIX, "stall");
+  const { response, dispatched } = await run(() => sse(primary.stream), {
+    config: bounded,
+    signal: client.signal,
+  });
+  const pending = readClient(response);
+  await nextTurn();
+  t.mock.timers.tick(12_000);
+  client.abort();
+  t.mock.timers.tick(75_000);
+  assert.equal((await pending).text, "A resposta começa aqui 🌱");
+  assert.equal(dispatched.length, 1);
+  assert.equal(primary.state.cancels, 1);
+});
+
+for (const failureMode of ["unavailable", "a repeated anchor"]) {
+  test(`partial output: SSE replacement with ${failureMode} surfaces the timeout after the prefix`, async (t) => {
+    process.env[FLAG] = "true";
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const { response } = await run(
+      ({ model }) => {
+        if (model === a) return sse(source([content("Sala 2")], "stall").stream);
+        if (failureMode === "unavailable") return new Response(null, { status: 503 });
+        return sse(
+          source([replacementContent("Sala 2 Sala 2 às dez."), replacementStop, DONE]).stream
+        );
+      },
+      { config: bounded }
+    );
+    const reader = response.body!.getReader();
+    assert.equal(decoder.decode((await reader.read()).value), content("Sala 2"));
+    const failure = assert.rejects(reader.read(), /combo-per-model-timeout/);
+    t.mock.timers.tick(75_000);
+    await failure;
+  });
+}
 
 function sentCheckpoint(dispatch: Dispatch) {
   const messages = dispatch.body.messages as Array<{ role: string; content: string }>;
@@ -1386,9 +1599,15 @@ test("the combo schema accepts and preserves the opt-in", async () => {
   };
   const parsed = createComboSchema.parse({
     ...payload,
-    config: { resumeStreamFromCheckpoint: true, reasoningCheckpointProviders: ["provider-b"] },
+    config: {
+      ...bounded,
+      resumeStreamFromCheckpoint: true,
+      reasoningCheckpointProviders: ["provider-b"],
+    },
   });
   assert.equal(parsed.config?.resumeStreamFromCheckpoint, true);
+  assert.equal(parsed.config?.boundNonStreamGeneration, true);
+  assert.equal(parsed.config?.streamCheckpointIdleMs, 75_000);
   assert.deepEqual(parsed.config?.reasoningCheckpointProviders, ["provider-b"]);
   assert.equal(
     createComboSchema.safeParse({ ...payload, config: { resumeStreamFromCheckpoint: "yes" } })

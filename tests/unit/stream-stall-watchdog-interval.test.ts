@@ -131,6 +131,24 @@ test("a disabled budget never arms, and clear() stops a pending check", (t) => {
   assert.equal(fired, 0);
 });
 
+test("a progress deadline expires even when every interval tick falls in a pause", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  let fired = 0;
+  const watchdog = createStallWatchdog(75_000, () => (fired += 1), "interval", "continue");
+  watchdog.arm();
+  for (let ping = 0; ping < 22; ping++) {
+    t.mock.timers.tick(ping === 0 ? 4_000 : 3_500);
+    watchdog.pause();
+    t.mock.timers.tick(1_500);
+    assert.equal(fired, 0);
+    watchdog.resume();
+  }
+  // 4s + 21 * 3.5s of demand. All checks at multiples of 5s found a paused client.
+  assert.equal(fired, 1);
+  t.mock.timers.tick(80_000);
+  assert.equal(fired, 1);
+});
+
 for (const mode of ["timer", "interval"] as const) {
   test(`${mode} mode does not count while paused and starts a full budget on resume`, (t) => {
     t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
@@ -152,6 +170,23 @@ for (const mode of ["timer", "interval"] as const) {
     watchdog.resume();
     t.mock.timers.tick(60_000);
     assert.equal(fired, 1, "resume() does not bring back a watchdog that already fired");
+  });
+
+  test(`${mode} mode: a progress deadline counts only time spent reading`, (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+    let fired = 0;
+    const watchdog = createStallWatchdog(8_000, () => (fired += 1), mode, "continue");
+    watchdog.arm();
+    for (const delay of [60_000, 2_000]) {
+      t.mock.timers.tick(3_000);
+      watchdog.pause();
+      t.mock.timers.tick(delay);
+      watchdog.resume();
+    }
+    t.mock.timers.tick(1_999);
+    assert.equal(fired, 0);
+    t.mock.timers.tick(1);
+    assert.equal(fired, 1);
   });
 
   test(`${mode} mode: resume() leaves a cleared or never armed watchdog off`, (t) => {

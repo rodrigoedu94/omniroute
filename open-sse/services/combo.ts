@@ -931,6 +931,7 @@ async function handleComboChatInner({
   const handleSingleModelWithTimeout = buildTargetTimeoutRunner({
     handleSingleModel: guardedHandleSingleModel,
     comboTargetTimeoutMs,
+    boundNonStreamGeneration: config.boundNonStreamGeneration === true,
     resolveTargetTimeoutMs: (target) =>
       resolveTargetTimeoutMsForTarget(
         config,
