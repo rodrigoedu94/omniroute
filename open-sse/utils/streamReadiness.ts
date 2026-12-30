@@ -391,6 +391,17 @@ function hasGeminiReasoningProgress(payload: Record<string, unknown>): boolean {
   });
 }
 
+export function hasChatReasoningDetailProgress(details: unknown): boolean {
+  return (
+    Array.isArray(details) &&
+    details.some((detail) => {
+      if (!isRecord(detail)) return false;
+      if (detail.type === "reasoning.encrypted") return hasNonEmptyString(detail.data);
+      return detail.type === "reasoning.text" && hasNonEmptyString(detail.signature);
+    })
+  );
+}
+
 function hasChatReasoningProgress(payload: Record<string, unknown>): boolean {
   if (!Array.isArray(payload.choices)) return false;
   return payload.choices.some((choice) => {
@@ -398,14 +409,7 @@ function hasChatReasoningProgress(payload: Record<string, unknown>): boolean {
     const delta = choice.delta;
     if (typeof delta.reasoning_content === "string" || typeof delta.reasoning === "string")
       return true;
-    return (
-      Array.isArray(delta.reasoning_details) &&
-      delta.reasoning_details.some((detail) => {
-        if (!isRecord(detail)) return false;
-        if (detail.type === "reasoning.encrypted") return hasNonEmptyString(detail.data);
-        return detail.type === "reasoning.text" && hasNonEmptyString(detail.signature);
-      })
-    );
+    return hasChatReasoningDetailProgress(delta.reasoning_details);
   });
 }
 

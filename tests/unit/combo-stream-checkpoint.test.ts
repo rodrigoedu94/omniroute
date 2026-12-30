@@ -1054,34 +1054,51 @@ test("partial output: a stalled SSE stream resumes once without repeating delive
   assert.doesNotMatch(logs.join("\n"), /A resposta começa|Primeiro verifico/);
 });
 
-test("partial output: SSE progress restarts the idle budget, a ping does not", async (t) => {
-  process.env[FLAG] = "true";
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  let upstream!: ReadableStreamDefaultController<Uint8Array>;
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      upstream = controller;
-      upstream.enqueue(encoder.encode(content("A resposta")));
-    },
+for (const progress of ["text", "encrypted", "signature"]) {
+  test(`partial output: SSE ${progress} progress restarts the idle budget`, async (t) => {
+    process.env[FLAG] = "true";
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        upstream = controller;
+        upstream.enqueue(encoder.encode(content("A resposta")));
+      },
+    });
+    const { response, dispatched } = await run(
+      ({ model }) => (model === a ? sse(stream) : sse(source(replacementFrames).stream)),
+      { config: bounded }
+    );
+    const pending = readClient(response);
+    await nextTurn();
+    t.mock.timers.tick(60_000);
+    if (progress !== "text") {
+      const detail =
+        progress === "encrypted"
+          ? { type: "reasoning.encrypted", data: "opaque" }
+          : { type: "reasoning.text", signature: "signed" };
+      upstream.enqueue(encoder.encode(first({ reasoning_details: [detail] })));
+      await nextTurn();
+      t.mock.timers.tick(20_000);
+      await nextTurn();
+      upstream.enqueue(encoder.encode(content(" termina.") + first({}, "stop") + DONE));
+      upstream.close();
+      assert.equal((await pending).text, "A resposta termina.");
+      assert.equal(dispatched.length, 1);
+      return;
+    }
+    upstream.enqueue(encoder.encode(content(" começa aqui 🌱")));
+    await nextTurn();
+    t.mock.timers.tick(60_000);
+    upstream.enqueue(encoder.encode(": ping\n\n"));
+    await nextTurn();
+    assert.equal(dispatched.length, 1);
+    t.mock.timers.tick(15_000);
+    await nextTurn();
+    assert.equal(dispatched.length, 2);
+    assert.equal((await pending).text, "A resposta começa aqui 🌱 e continua.");
   });
-  const { response, dispatched } = await run(
-    ({ model }) => (model === a ? sse(stream) : sse(source(replacementFrames).stream)),
-    { config: bounded }
-  );
-  const pending = readClient(response);
-  await nextTurn();
-  t.mock.timers.tick(60_000);
-  upstream.enqueue(encoder.encode(content(" começa aqui 🌱")));
-  await nextTurn();
-  t.mock.timers.tick(60_000);
-  upstream.enqueue(encoder.encode(": ping\n\n"));
-  await nextTurn();
-  assert.equal(dispatched.length, 1);
-  t.mock.timers.tick(15_000);
-  await nextTurn();
-  assert.equal(dispatched.length, 2);
-  assert.equal((await pending).text, "A resposta começa aqui 🌱 e continua.");
-});
+}
 
 test("partial output: cancelling a stalled SSE stream never starts the backup", async (t) => {
   process.env[FLAG] = "true";

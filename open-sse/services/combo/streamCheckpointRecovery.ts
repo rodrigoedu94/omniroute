@@ -27,6 +27,7 @@
 import { sanitizeErrorMessage } from "../../utils/error.ts";
 import { inheritEmptyTurnPolicy } from "../../utils/emptyTurnPolicy.ts";
 import { inheritNoReplayResponse } from "../../utils/noReplayResponse.ts";
+import { hasChatReasoningDetailProgress } from "../../utils/streamReadiness.ts";
 import { createStallWatchdog, type StallWatchdog } from "../../utils/streamStallWatchdog.ts";
 import { COMBO_PER_MODEL_TIMEOUT_REASON } from "./comboAbortReasons.ts";
 import { isEventStreamResponse } from "./firstOutputStream.ts";
@@ -425,7 +426,9 @@ class CheckpointStream {
     this.identity ??= frame.identity;
     this.collector.addDelta(frame.delta);
     this.collector.addText(frame.content);
-    if (frame.content || plainReasoningOf(frame.delta)) this.idle.arm();
+    // Signed and encrypted reasoning signals progress but cannot be forwarded.
+    const text = frame.content || plainReasoningOf(frame.delta);
+    if (text || hasChatReasoningDetailProgress(frame.delta.reasoning_details)) this.idle.arm();
   }
 
   private onEvent(controller: Controller, event: Uint8Array): void {
