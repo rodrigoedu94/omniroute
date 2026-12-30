@@ -1066,6 +1066,7 @@ for (const [progress, detail] of Object.entries({
   encrypted: { type: "reasoning.encrypted", data: "opaque" },
   signature: { type: "reasoning.text", signature: "signed" },
   reasoning: { type: "reasoning.text", text: "Analisando" },
+  summary: { type: "reasoning.summary", index: 0, summary: "Analisando" },
 })) {
   test(`partial output: SSE ${progress} progress restarts the idle budget`, async (t) => {
     process.env[FLAG] = "true";
