@@ -1027,37 +1027,39 @@ for (const outcome of ["success", "both stalled", "cancelled"] as const) {
   });
 }
 
-test("partial output: a stalled SSE stream resumes once without repeating delivered text", async (t) => {
-  process.env[FLAG] = "true";
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  const primary = source(PREFIX, "stall");
-  const { response, dispatched, logs } = await run(
-    ({ model }) => (model === a ? sse(primary.stream) : sse(source(replacementFrames).stream)),
-    { config: bounded }
-  );
-  // A slow client has not drained the first chunk yet. No upstream read is pending.
-  await nextTurn();
-  t.mock.timers.tick(80_000);
-  await nextTurn();
-  assert.equal(primary.state.cancels, 0);
-  const pending = readClient(response);
-  await nextTurn();
-  t.mock.timers.tick(74_999);
-  await nextTurn();
-  assert.equal(dispatched.length, 1);
-  t.mock.timers.tick(1);
-  await nextTurn();
-  assert.deepEqual(
-    dispatched.map((d) => d.model),
-    [a, b]
-  );
-  const client = await pending;
-  assert.equal(primary.state.cancels, 1);
-  assert.equal(client.text, "A resposta começa aqui 🌱 e continua.");
-  assert.equal(client.doneCount, 1);
-  assert.equal(dispatched[1].body[UPSTREAM_ONLY], true);
-  assert.doesNotMatch(logs.join("\n"), /A resposta começa|Primeiro verifico/);
-});
+for (const clientDelay of [74_000, 80_000]) {
+  test(`partial output: stalled SSE resumes once after a ${clientDelay}ms client pause`, async (t) => {
+    process.env[FLAG] = "true";
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const primary = source([PREFIX.join("") + ": ping\n\n"], "stall");
+    const { response, dispatched, logs } = await run(
+      ({ model }) => (model === a ? sse(primary.stream) : sse(source(replacementFrames).stream)),
+      { config: bounded }
+    );
+    // A slow client has not drained the first chunk yet. No upstream read is pending.
+    await nextTurn();
+    t.mock.timers.tick(clientDelay);
+    await nextTurn();
+    assert.equal(primary.state.cancels, 0);
+    const pending = readClient(response);
+    await nextTurn();
+    t.mock.timers.tick(74_999);
+    await nextTurn();
+    assert.equal(dispatched.length, 1);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.deepEqual(
+      dispatched.map((d) => d.model),
+      [a, b]
+    );
+    const client = await pending;
+    assert.equal(primary.state.cancels, 1);
+    assert.equal(client.text, "A resposta começa aqui 🌱 e continua.");
+    assert.equal(client.doneCount, 1);
+    assert.equal(dispatched[1].body[UPSTREAM_ONLY], true);
+    assert.doesNotMatch(logs.join("\n"), /A resposta começa|Primeiro verifico/);
+  });
+}
 
 for (const progress of ["text", "encrypted", "signature"]) {
   test(`partial output: SSE ${progress} progress restarts the idle budget`, async (t) => {

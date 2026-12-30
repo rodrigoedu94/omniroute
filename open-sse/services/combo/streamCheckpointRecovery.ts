@@ -28,7 +28,11 @@ import { sanitizeErrorMessage } from "../../utils/error.ts";
 import { inheritEmptyTurnPolicy } from "../../utils/emptyTurnPolicy.ts";
 import { inheritNoReplayResponse } from "../../utils/noReplayResponse.ts";
 import { hasChatReasoningDetailProgress } from "../../utils/streamReadiness.ts";
-import { createStallWatchdog, type StallWatchdog } from "../../utils/streamStallWatchdog.ts";
+import {
+  createStallWatchdog,
+  readStallWatchdogMode,
+  type StallWatchdog,
+} from "../../utils/streamStallWatchdog.ts";
 import { COMBO_PER_MODEL_TIMEOUT_REASON } from "./comboAbortReasons.ts";
 import { isEventStreamResponse } from "./firstOutputStream.ts";
 import { classifyPreContentReadFailure } from "./preContentTransportFailure.ts";
@@ -299,18 +303,16 @@ class CheckpointStream {
     private readonly options: ComboStreamCheckpointOptions
   ) {
     this.reader = source.getReader();
-    this.idle = createStallWatchdog(options.idleTimeoutMs ?? 0, () => {
-      // Check demand only at expiry. A burst of pings can briefly fill the queue
-      // even for a draining client, and must not restart the clock on every pull.
-      if (this.enqueued) {
-        this.idle.pause();
-        this.idle.arm();
-        return;
-      }
-      this.idleError = new Error(COMBO_PER_MODEL_TIMEOUT_REASON);
-      // Cancelling settles the pending read as EOF. Keep the failure if resumption fails.
-      void this.reader.cancel(this.idleError).catch(() => undefined);
-    });
+    this.idle = createStallWatchdog(
+      options.idleTimeoutMs ?? 0,
+      () => {
+        this.idleError = new Error(COMBO_PER_MODEL_TIMEOUT_REASON);
+        // Cancelling settles the pending read as EOF. Keep the failure if resumption fails.
+        void this.reader.cancel(this.idleError).catch(() => undefined);
+      },
+      readStallWatchdogMode(),
+      "continue"
+    );
     this.collector = new ChatCheckpointCollector(options.maxCheckpointBytes);
     if (options.signal.aborted) this.abort(options.signal.reason);
     else options.signal.addEventListener("abort", this.onClientAbort, { once: true });
@@ -350,6 +352,7 @@ class CheckpointStream {
     while (!this.finished && !this.cancelled && !this.enqueued) {
       await this.step(controller);
     }
+    if ((controller.desiredSize ?? 0) <= 0) this.idle.pause();
   }
 
   private async step(controller: Controller): Promise<void> {
