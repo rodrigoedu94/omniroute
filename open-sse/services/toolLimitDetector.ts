@@ -77,18 +77,8 @@ export function parseToolLimitFromError(errorMessage: string): number | null {
   return null;
 }
 
-const TOOL_LIMIT_ERROR_INDICATORS = [
-  "maximum number of tools",
-  "too many tools",
-  "tools limit",
-  "'tools'",
-  "maximum number of items",
-];
-
 export function shouldDetectLimit(errorMessage: string, statusCode: number): boolean {
-  if (statusCode !== 400) return false;
-  const lower = errorMessage.toLowerCase();
-  return TOOL_LIMIT_ERROR_INDICATORS.some((indicator) => lower.includes(indicator));
+  return statusCode === 400 && /tool/i.test(errorMessage);
 }
 
 /** Remember the ceiling an upstream states when it refuses a request for carrying too many tools. */
