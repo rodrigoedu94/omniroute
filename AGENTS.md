@@ -223,6 +223,27 @@ Create the worktree with `scripts/dev/new-worktree.sh <branch> <base>`. The scri
 it under `.claude/worktrees/` so build tooling excludes it from the main checkout, hard-links
 `node_modules` for Turbopack compatibility, and copies the local Husky hook files.
 
+### Updating the OmniRoute fork from next-web
+
+This rule applies only to `rodrigoedu94/omniroute`. Before each image update, upstream sync or
+change to a local fix, check `ghcr.io/cheaper-inference/omniroute:next-web`. Resolve the index
+digest, the target platform's manifest digest and the source commit from its build provenance.
+Compare them with the image pinned in the deployment repository. Recheck the tag before promotion.
+If it moved, assess the new digest separately. Never transfer test results between digests.
+
+1. Test the pinned image and the new official image with the same workload, settings and resource
+   limits in isolation. Use synthetic inputs. Record the revisions, digests, commands and outcomes
+   in the issue and PR. If the digest is unchanged, reuse matching evidence.
+2. Run each local regression test against the new official version. Drop fixes it already covers.
+   If a failure remains, port only the smallest change that makes the test pass. Keep each fix
+   separate from host paths, credentials and deployment settings so it can be reapplied or removed.
+3. Prefer the unmodified official image when it passes. Otherwise build from its verified revision
+   and test the exact candidate, including account rotation, JSON and SSE recovery without duplicate
+   output, cancellation and `no_log=1`. Check normal requests as well as failures.
+4. Propose the new digest by PR only with a demonstrated improvement over the pin and no regression.
+   Record the previous digest for rollback. If provenance, benefit or compatibility is unclear,
+   keep the pin and document the gap. A tag change alone never authorizes deployment.
+
 ### Base-green check
 
 Check the target release branch for an open `Release branch not green` issue (label `base-red`).
